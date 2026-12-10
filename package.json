@@ -1,0 +1,16 @@
+{
+  "name": "@soundheart/glite",
+  "version": "0.1.0",
+  "description": "Local, CI-free phase enforcement and red-green proof gates for Gemini in Antigravity CLI (agy).",
+  "type": "module",
+  "bin": {
+    "glite": "./glite.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/glite.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}

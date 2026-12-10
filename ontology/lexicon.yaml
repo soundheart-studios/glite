@@ -1,0 +1,24 @@
+# Shared planning & design vocabulary.
+version: 1
+
+concepts:
+  - term: surface area
+    means: a boundary where a system is used or extended (CLI, hook, skill, UI, file contract)
+    not: feature count
+  - term: gap
+    means: a known difference between current state and fully working; tracked until closed
+  - term: fidelity
+    means: quality judged against a named reference or explicit acceptance bar
+    not: blindly copying a reference
+  - term: worth
+    means: gain justifies the lift (effort, tokens, complexity, upkeep)
+  - term: elegance
+    means: simple surface with meaningful capability behind it
+    not: fewest components overall
+  - term: leverage
+    means: outsized gain for effort, or reusing an existing contract cleanly
+  - term: signal
+    means: information that changes a decision
+    not: more information
+  - term: materiality
+    means: big enough to change a conclusion, phase boundary, or verification check

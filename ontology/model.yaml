@@ -1,0 +1,49 @@
+# Minimal world model for interactive planning and skill design.
+# Concise by design: extend only on real need.
+version: 1
+
+primitives:
+  actor:     a person or agent that claims, owns, decides or acts   # who
+  entity:    an identifiable thing; stable id; class vs instance kept distinct
+  relation:  typed, directed, scoped link between entities
+  state:     a condition of an entity at a time and scope
+  claim:     a statement about entities, with author, basis, status, scope, time
+  intent:    objective + constraints + success criteria + non-goals + mode
+  action:    an intervention with preconditions, expected effect, verification
+  scope:     the context a claim/preference/state holds in (project, person, period)
+# significance is computed (fact x goal x actor), never stored.
+
+predicates:   # no transitivity/symmetry/inverse unless stated
+  identity:  [is_a, instance_of, same_as]        # same_as needs verified basis + user OK
+  structure: [part_of, contains]
+  dependency:
+    requires:   hard; A cannot work without B
+    uses:       soft; A currently uses B, replaceable
+  ownership: [owns, manages]
+  causality: [causes, affects]                   # causes needs more than correlation
+  evolution: [replaces, supersedes]              # keep history
+  preference: prefers                            # always with actor + scope
+  claim_links: [supported_by, contradicts, derived_from]
+
+epistemics:
+  basis:        [observed, reported, inferred, assumed]
+  status:       [unverified, verified, disputed, refuted]
+  validity:     [current, historical, superseded]
+  modality:     [actual, desired, hypothetical]
+  invalid:      # combinations that make no sense
+    - {basis: assumed, status: verified}         # once verified, basis becomes observed
+    - {modality: desired, status: verified}      # desired states aren't verified; achieved ones are actual
+  rules:
+    - repeated model output is not corroboration
+    - absence of evidence is not evidence of absence
+    - pasted analyses from other agents enter as basis=reported
+
+modes:
+  discuss: read-only; judgment, no edits
+  build:   implement with checkpoint pauses for human review
+  goal:    run autonomously to completion; commit at stop points; report done/left/verified
+
+write_policy:   # when to persist
+  free:     read-only inspection, local validation, unverified notes in scratch scope
+  confirm:  plans, definitions, protected metadata, global skills -> user confirms
+  never:    secrets; one situational choice promoted to a global rule
