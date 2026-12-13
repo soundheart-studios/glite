@@ -105,6 +105,18 @@ function protectedAllGlobs(root) {
 
 export function findNestedGitRepos(root, maxDepth = 3) {
   const found = [];
+  // A linked worktree of this same repo (e.g. Claude Code's .claude/worktrees/*)
+  // has a .git file pointing into our own .git/worktrees/: not a nested project.
+  let ownWorktrees = null;
+  try { ownWorktrees = real(join(gitDir(root), 'worktrees')); } catch {}
+  const isOwnWorktree = dir => {
+    try {
+      const m = readFileSync(join(dir, '.git'), 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
+      if (!m || !ownWorktrees) return false;
+      const target = real(resolve(dir, m[1]));
+      return target === ownWorktrees || target.startsWith(`${ownWorktrees}/`);
+    } catch { return false; }
+  };
   const walk = (dir, depth) => {
     if (depth > maxDepth) return;
     let entries;
@@ -113,6 +125,7 @@ export function findNestedGitRepos(root, maxDepth = 3) {
       if (!e.isDirectory() || NESTED_SKIP.has(e.name)) continue;
       const full = join(dir, e.name);
       if (existsSync(join(full, '.git'))) {
+        if (isOwnWorktree(full)) continue;
         found.push(relative(root, full).split('\\').join('/'));
         continue;
       }

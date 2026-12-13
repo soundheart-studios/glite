@@ -1385,3 +1385,23 @@ test('guard list says when Codex has glite hooks installed but not yet approved'
     assert.match(list(), /Tool-time guards reach: agy, claude, codex\. Commit/);
   } finally { g.done(); }
 });
+
+test('init ignores linked worktrees of the same repo (e.g. .claude/worktrees) but still flags real nested repos', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-wt-'));
+  const root = join(dir, 'r');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t'); git(root, 'config', 'user.name', 't');
+    w(root, 'a.txt', 'a'); git(root, 'add', '-A'); git(root, 'commit', '-q', '-m', 'a');
+    assert.equal(git(root, 'worktree', 'add', '-q', '.claude/worktrees/agent-1', '-b', 'agent-1').code, 0);
+    const r = sh(root, 'node', [GLITE, 'init']);
+    assert.equal(r.code, 0, r.out);
+    mkdirSync(join(root, 'vendor-lib'));
+    git(join(root, 'vendor-lib'), 'init', '-q');
+    const nested = sh(root, 'node', [GLITE, 'init']);
+    assert.notEqual(nested.code, 0);
+    assert.match(nested.out, /nested git repo\(s\) .*: vendor-lib\./);
+    assert.doesNotMatch(nested.out, /agent-1/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
