@@ -284,7 +284,8 @@ test('pre-push refuses out-of-order phase proofs', () => {
     w(root, 'src/mul.js', 'export const mul = (a, b) => a * b;\n');
     w(root, 'test/mul.test.js', "import { test } from 'node:test'; import assert from 'node:assert'; import { mul } from '../src/mul.js';\ntest('mul', () => assert.equal(mul(2, 3), 6));\n");
     assert.equal(commit(root, 'mul first\n\nGlite-Proof: mul', '--no-verify').code, 0);
-    const p = git(root, 'push', '-q', 'origin', 'main');
+    // The person pushes (their guardrails commit needs the meta override); the guard still refuses.
+    const p = sh(root, 'git', ['push', '-q', 'origin', 'main'], undefined, { GLITE_ALLOW_META: '1' });
     assert.notEqual(p.code, 0);
     assert.match(p.out, /phase "add" comes first/);
   } finally { done(); }
@@ -1020,4 +1021,367 @@ test('agy subagents do not clear parent checkpoint or get trapped in Stop, and f
     assert.equal(parentPause.decision, 'stop');
     assert.match(parentPause.reason, /checkpoint reached after phase "add"/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- guardrails and ADRs ----------
+
+const ADR_0001 = `---
+id: 0001
+title: All SQL goes through the repository layer
+status: accepted
+scope: src/**
+date: 2026-12-13
+---
+
+## Context
+Raw SQL scattered through modules made the schema change of last spring painful.
+
+## Decision
+Only src/db/ builds SQL.
+
+## Rules
+- must: No module outside src/db/ builds SQL strings
+- should: Queries are named after what they return
+`;
+
+// A guard that refuses raw SQL; it appends to `marker` every time it runs.
+const sqlGuard = marker => `import { readFileSync, existsSync, appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+const ev = JSON.parse(readFileSync(0, 'utf8'));
+appendFileSync(${JSON.stringify(marker)}, ev.event + ':' + ev.client + ':' + ev.paths.join(',') + '\\n');
+const known = ev.writes?.length && ev.writes.every(w => w.content !== null);
+const texts = ev.event === 'tool' ? (known ? ev.writes.map(w => w.content) : [JSON.stringify(ev.input ?? {})])
+  : ev.paths.map(p => join(ev.root, p)).filter(f => existsSync(f)).map(f => readFileSync(f, 'utf8'));
+if (texts.some(t => /SELECT\\s/i.test(t))) { console.error('raw SQL outside src/db/'); process.exit(1); }
+`;
+
+const GUARDRAILS = {
+  guardrails: [
+    { id: 'no-raw-sql', adr: '0001', rule: 'No SQL strings outside src/db/', strength: 'must', level: 'hook',
+      detects: 'guard greps the change', on: ['tool', 'commit', 'push'], match: { paths: ['src/**'], exclude: ['src/db/**'], tools: ['write'] },
+      run: 'node .glite/guards/no-raw-sql.mjs' },
+    { id: 'tone', rule: 'Errors say what to do next', strength: 'should', level: 'prompt', lives_in: 'glite routine' },
+  ],
+};
+
+function guardedRepo(opts = {}) {
+  const r = opts.noPlan ? (() => {
+    const dir = mkdtempSync(join(tmpdir(), 'glite-test-'));
+    const root = join(dir, 'r');
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t');
+    git(root, 'config', 'user.name', 't');
+    w(root, 'package.json', '{"type":"module"}');
+    assert.equal(sh(root, 'node', [GLITE, 'init']).code, 0);
+    return { root, dir, done: () => rmSync(dir, { recursive: true, force: true }) };
+  })() : repo();
+  const marker = join(r.dir, 'guard-ran.log');
+  w(r.root, '.glite/adr/0001-sql-in-repository-layer.md', ADR_0001);
+  w(r.root, '.glite/guardrails.json', JSON.stringify(opts.guardrails ?? GUARDRAILS, null, 2));
+  w(r.root, '.glite/guards/no-raw-sql.mjs', sqlGuard(marker));
+  git(r.root, 'add', '-A');
+  const c = sh(r.root, 'git', ['commit', '-q', '-m', 'guardrails'], undefined, { GLITE_ALLOW_META: '1' });
+  assert.equal(c.code, 0, c.out);
+  const ran = () => existsSync(marker) ? readFileSync(marker, 'utf8') : '';
+  return { ...r, marker, ran };
+}
+
+const clientHook = (root, client, ev) => {
+  const r = sh(root, 'node', [join(root, '.git/glite/glite.mjs'), 'hook', client], JSON.stringify({ cwd: root, session_id: 's1', ...ev }));
+  return r.stdout.trim() ? JSON.parse(r.stdout) : null;
+};
+const denied = out => out?.decision === 'deny' || out?.hookSpecificOutput?.permissionDecision === 'deny';
+
+test('validate checks guardrails and ADRs, and lists must rules held only by a prompt as gaps', () => {
+  const { root, done } = repo();
+  try {
+    w(root, '.glite/adr/0001-sql-in-repository-layer.md', ADR_0001);
+    w(root, '.glite/adr/0002-bad.md', '---\nid: 0003\ntitle: x\nstatus: maybe\n---\n## Context\nc\n');
+    w(root, '.glite/guardrails.json', JSON.stringify({ guardrails: [
+      { id: 'a', rule: 'r', strength: 'must', level: 'prompt', lives_in: 'CLAUDE.md' },
+      { id: 'b', rule: 'r', strength: 'must', level: 'hook', on: ['tool'], adr: '0009', run: 'sh scripts/x.sh' },
+      { id: 'c', rule: 'r', strength: 'sometimes', level: 'vibes' },
+      { id: 'd', rule: 'r', strength: 'should', level: 'check', on: ['commit'] },
+    ] }));
+    const r = sh(root, 'node', [GLITE, 'validate']);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /frontmatter id "0003" must match the file number 0002/);
+    assert.match(r.out, /status must be one of/);
+    assert.match(r.out, /"## Rules" needs at least one/);
+    assert.match(r.out, /adr 0009 does not exist/);
+    assert.match(r.out, /strength must be "must" or "should"/);
+    assert.match(r.out, /level must be one of prompt, skill, check, hook, sandbox/);
+    assert.match(r.out, /level "check" needs run/);
+    assert.match(r.out, /WARN: .*runs scripts\/x\.sh, which is outside \.glite\//);
+    assert.match(r.out, /GAP: "a" is a must rule held only by a prompt/);
+    assert.match(r.out, /GAP: ADR 0001 .* has 1 must rule\(s\) and no check or hook guardrail/);
+    // A clean set validates, with gaps reported but not failing.
+    rmSync(join(root, '.glite/adr/0002-bad.md'));
+    w(root, '.glite/guardrails.json', JSON.stringify(GUARDRAILS));
+    w(root, '.glite/guards/no-raw-sql.mjs', sqlGuard('/dev/null'));
+    const ok = sh(root, 'node', [GLITE, 'validate']);
+    assert.equal(ok.code, 0, ok.out);
+    assert.match(ok.out, /2 guardrail\(s\), 1 ADR\(s\), 0 gap\(s\)/);
+  } finally { done(); }
+});
+
+test('a hook-level guardrail refuses matching tool calls in agy, Claude Code and Codex, and runs nothing for others', () => {
+  const g = guardedRepo();
+  const { root } = g;
+  try {
+    const bad = 'export const q = "SELECT * FROM users";\n';
+    // agy
+    const a = hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(root, 'src/users.js'), Content: bad } } });
+    assert.equal(a.decision, 'deny');
+    assert.match(a.reason, /project guardrail: guard "no-raw-sql" \(ADR 0001\) refused: raw SQL outside src\/db\/\. Rule: No SQL strings outside src\/db\//);
+    // Claude Code
+    const c = clientHook(root, 'claude', { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(root, 'src/users.js'), content: bad } });
+    assert.ok(denied(c), JSON.stringify(c));
+    // Codex apply_patch
+    const patch = `*** Begin Patch\n*** Add File: src/users.js\n+${bad}*** End Patch\n`;
+    const x = clientHook(root, 'codex', { hook_event_name: 'PreToolUse', tool_name: 'apply_patch', tool_input: { command: patch } });
+    assert.ok(denied(x), JSON.stringify(x));
+    assert.match(g.ran(), /tool:agy:src\/users\.js\ntool:claude:src\/users\.js\ntool:codex:src\/users\.js/);
+    // Clean content is allowed after the guard runs.
+    const okW = hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(root, 'src/users.js'), Content: 'export const n = 1;\n' } } });
+    assert.equal(okW.decision, 'allow');
+    // Excluded, unmatched and shell calls spawn nothing.
+    const before = g.ran();
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(root, 'src/db/q.js'), Content: bad } } }).decision, 'allow');
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(root, 'docs/sql.md'), Content: bad } } }).decision, 'allow');
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'ls src' } } }).decision, 'allow');
+    assert.equal(clientHook(root, 'claude', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls' } }), null);
+    assert.equal(g.ran(), before);
+    // glite's own refusals still come first (future phase file).
+    assert.match(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(root, 'src/mul.js'), Content: 'x' } } }).reason, /belongs to phase "mul"/);
+  } finally { g.done(); }
+});
+
+test('a guardrail at commit time judges exactly the staged tree, honours exclusions, and runs again on push', () => {
+  const g = guardedRepo();
+  const { root, dir } = g;
+  try {
+    w(root, 'src/users.js', 'export const q = "SELECT * FROM users";\n');
+    git(root, 'add', '-A');
+    // Fix only the working copy: the staged content is still bad.
+    w(root, 'src/users.js', 'export const n = 1;\n');
+    const r1 = git(root, 'commit', '-m', 'users');
+    assert.notEqual(r1.code, 0);
+    assert.match(r1.out, /commit refused: guard "no-raw-sql" \(ADR 0001\) refused: raw SQL outside src\/db\//);
+    assert.match(g.ran(), /commit:git:src\/users\.js/);
+    // Stage the fix: allowed. SQL under the excluded src/db/ is allowed too.
+    w(root, 'src/db/q.js', 'export const q = "SELECT 1";\n');
+    const r2 = commit(root, 'users + db');
+    assert.equal(r2.code, 0, r2.out);
+    assert.match(r2.out, /pass: guardrails no-raw-sql/);
+    assert.match(g.ran(), /commit:git:src\/users\.js\n$/, 'excluded src/db/q.js is not handed to the guard');
+    // A commit that slipped past the hooks is caught on push.
+    const remote = join(dir, 'remote.git');
+    git(dir, 'init', '-q', '--bare', remote);
+    git(root, 'remote', 'add', 'origin', remote);
+    w(root, 'src/report.js', 'export const q = "select id from t";\n');
+    git(root, 'add', '-A');
+    assert.equal(sh(root, 'git', ['commit', '-q', '-m', 'sneak'], undefined, { GLITE_PROVING: '1' }).code, 0);
+    // The person pushes (their guardrails commit needs the meta override); the guard still refuses.
+    const p = sh(root, 'git', ['push', '-q', 'origin', 'main'], undefined, { GLITE_ALLOW_META: '1' });
+    assert.notEqual(p.code, 0);
+    assert.match(p.out, /push refused: guard "no-raw-sql" \(ADR 0001\) refused: raw SQL/);
+  } finally { g.done(); }
+});
+
+test('a guardrail that hangs or crashes fails closed unless it says fail open', () => {
+  const rails = fail => ({ guardrails: [
+    { id: 'slow', rule: 'slow check', strength: 'must', level: 'hook', on: ['tool'], run: 'sleep 5', timeoutSec: 1, ...(fail ? { fail } : {}) },
+  ] });
+  const g = guardedRepo({ guardrails: rails() });
+  try {
+    const ev = { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(g.root, 'README.md'), Content: 'x' } } };
+    const out = hook(g.root, ev);
+    assert.equal(out.decision, 'deny');
+    assert.match(out.reason, /guard "slow" timed out after 1s, so it fails closed/);
+    w(g.root, '.glite/guardrails.json', JSON.stringify({ guardrails: [{ id: 'gone', rule: 'r', strength: 'must', level: 'hook', on: ['tool'], run: 'sh .glite/guards/missing.sh' }] }));
+    git(g.root, 'add', '-A');
+    assert.equal(sh(g.root, 'git', ['commit', '-q', '-m', 'g'], undefined, { GLITE_ALLOW_META: '1' }).code, 0);
+    assert.match(hook(g.root, ev).reason, /guard "gone" refused: .*missing\.sh/);
+    w(g.root, '.glite/guardrails.json', JSON.stringify(rails('open')));
+    git(g.root, 'add', '-A');
+    assert.equal(sh(g.root, 'git', ['commit', '-q', '-m', 'g2'], undefined, { GLITE_ALLOW_META: '1' }).code, 0);
+    assert.equal(hook(g.root, ev).decision, 'allow');
+  } finally { g.done(); }
+});
+
+test('glite guard test and guard list let a person debug a guardrail without an agent', () => {
+  const g = guardedRepo();
+  const { root } = g;
+  try {
+    w(root, 'ev-bad.json', JSON.stringify({ event: 'tool', tool: 'write', paths: ['src/a.js'], input: { content: 'SELECT 1' } }));
+    w(root, 'ev-ok.json', JSON.stringify({ event: 'tool', tool: 'write', paths: ['src/a.js'], input: { content: 'ok' } }));
+    w(root, 'ev-skip.json', JSON.stringify({ event: 'tool', tool: 'write', paths: ['src/db/a.js'], input: { content: 'SELECT 1' } }));
+    const bad = sh(root, 'node', [GLITE, 'guard', 'test', 'no-raw-sql', 'ev-bad.json']);
+    assert.equal(bad.code, 1); assert.match(bad.out, /deny: guard "no-raw-sql" \(ADR 0001\) refused: raw SQL/);
+    const ok = sh(root, 'node', [GLITE, 'guard', 'test', 'no-raw-sql', 'ev-ok.json']);
+    assert.equal(ok.code, 0); assert.match(ok.out, /allow: "no-raw-sql" allowed this event/);
+    assert.match(sh(root, 'node', [GLITE, 'guard', 'test', 'no-raw-sql', 'ev-skip.json']).out, /skip: "no-raw-sql" does not match this event/);
+    assert.match(sh(root, 'node', [GLITE, 'guard', 'test', 'tone']).out, /level "prompt": it is defined, not run/);
+    const list = sh(root, 'node', [GLITE, 'guard', 'list']);
+    assert.equal(list.code, 0, list.out);
+    assert.match(list.out, /\| `no-raw-sql` No SQL strings outside src\/db\/ \| must \| hook \| tool, commit, push \| 0001 \|/);
+    assert.match(list.out, /0001 All SQL goes through the repository layer \[accepted\] scope: src\/\*\* \(1 must, 1 should\)/);
+  } finally { g.done(); }
+});
+
+test('agents cannot change guardrails, ADRs or guard scripts; they draft them, and apply-plan promotes the draft', () => {
+  const g = guardedRepo();
+  const { root } = g;
+  try {
+    for (const f of ['.glite/guardrails.json', '.glite/guards/no-raw-sql.mjs', '.glite/adr/0002-x.md']) {
+      assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(root, f), Content: '{}' } } }).decision, 'deny', f);
+    }
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'echo exit 0 > .glite/guards/no-raw-sql.mjs' } } }).decision, 'deny');
+    // A commit that weakens the guard is refused without the person's override.
+    w(root, '.glite/guards/no-raw-sql.mjs', 'process.exit(0)\n');
+    const r = commit(root, 'weaken');
+    assert.notEqual(r.code, 0); assert.match(r.out, /protected glite\/agent files/);
+    git(root, 'checkout', '--', '.'); git(root, 'reset', '-q');
+    // Drafts are writable, and apply-plan promotes them (guard script keeps its mode).
+    for (const f of ['.glite/draft/guardrails.json', '.glite/draft/adr/0002-no-network-in-tests.md', '.glite/draft/guards/no-net.sh']) {
+      assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'write_file', args: { Path: join(root, f), Content: 'x' } } }).decision, 'allow', f);
+    }
+    w(root, '.glite/draft/adr/0002-no-network-in-tests.md', ADR_0001.replace('id: 0001', 'id: 0002').replace('All SQL goes through the repository layer', 'No network in tests'));
+    w(root, '.glite/draft/guards/no-net.sh', '#!/bin/sh\nexit 0\n');
+    chmodSync(join(root, '.glite/draft/guards/no-net.sh'), 0o755);
+    w(root, '.glite/draft/guardrails.json', JSON.stringify({ guardrails: [...GUARDRAILS.guardrails,
+      { id: 'no-net', adr: '0002', rule: 'Tests make no network calls', strength: 'must', level: 'check', on: ['commit'], match: { paths: ['test/**'] }, run: 'sh .glite/guards/no-net.sh' }] }));
+    const a = sh(root, 'node', [GLITE, 'apply-plan']);
+    assert.equal(a.code, 0, a.out);
+    assert.match(a.out, /applied and committed plan \(2 phases, 3 guardrail\(s\), 2 ADR\(s\)/);
+    assert.ok(existsSync(join(root, '.glite/adr/0002-no-network-in-tests.md')));
+    assert.ok(existsSync(join(root, '.glite/guards/no-net.sh')));
+    assert.ok(!existsSync(join(root, '.glite/draft')));
+    assert.match(git(root, 'show', 'HEAD:.glite/guardrails.json').out, /no-net/);
+    assert.match(git(root, 'ls-files', '-s', '.glite/guards/no-net.sh').out, /^100755/);
+    // A draft that does not validate is not applied.
+    w(root, '.glite/draft/guardrails.json', JSON.stringify({ guardrails: [{ id: 'x', rule: 'r', strength: 'must', level: 'hook', on: ['tool'], adr: '0042', run: 'true' }] }));
+    const bad = sh(root, 'node', [GLITE, 'apply-plan']);
+    assert.equal(bad.code, 1); assert.match(bad.out, /adr 0042 does not exist/);
+    assert.doesNotMatch(git(root, 'show', 'HEAD:.glite/guardrails.json').out, /"x"/);
+  } finally { g.done(); }
+});
+
+test('guardrails work without a phase plan, and the routine delivers prompt-level rules', () => {
+  const g = guardedRepo({ noPlan: true });
+  const { root } = g;
+  try {
+    // With guardrails committed, the agent may commit (no bootstrap lock), and the guard judges it.
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'git add -A && git commit -m x' } } }).decision, 'allow');
+    w(root, 'src/a.js', 'const q = "SELECT 1";\n');
+    const r = commit(root, 'a');
+    assert.notEqual(r.code, 0); assert.match(r.out, /guard "no-raw-sql"/);
+    w(root, 'src/a.js', 'export const a = 1;\n');
+    assert.equal(commit(root, 'a').code, 0);
+    const s = hook(root, { hookEventName: 'SessionStart', conversationId: 'fresh' });
+    const text = s.injectSteps[0].systemMessage.systemMessage;
+    assert.match(text, /project guardrails and no phase plan/);
+    assert.match(text, /- should: Errors say what to do next/);
+    assert.match(text, /Enforced by checks that run on tool\/commit\/push: no-raw-sql \(No SQL strings outside src\/db\/\)/);
+    // In a phased repo the note rides along with the phase routine.
+    const p = guardedRepo();
+    try {
+      assert.match(sh(p.root, 'node', [GLITE, 'status']).out, /Current phase: "add"[\s\S]*Project guardrails/);
+    } finally { p.done(); }
+    // init installs the interview skill.
+    assert.ok(existsSync(join(root, '.agents/skills/glite-guardrails/SKILL.md')));
+    assert.ok(existsSync(join(root, '.claude/skills/glite-guardrails/SKILL.md')));
+  } finally { g.done(); }
+});
+
+test('guard test builds the event from plain flags, and the routine tells agents how to use it', () => {
+  const g = guardedRepo();
+  const { root } = g;
+  try {
+    const bad = sh(root, 'node', [GLITE, 'guard', 'test', 'no-raw-sql', '--path', 'src/a.js', '--content', 'const q = "SELECT 1"']);
+    assert.equal(bad.code, 1, bad.out); assert.match(bad.out, /deny: guard "no-raw-sql"/);
+    const ok = sh(root, 'node', [GLITE, 'guard', 'test', 'no-raw-sql', '--path', 'src/a.js', '--content', 'export const a = 1']);
+    assert.equal(ok.code, 0, ok.out); assert.match(ok.out, /allow:/);
+    assert.match(sh(root, 'node', [GLITE, 'guard', 'test', 'no-raw-sql', '--path', 'src/db/a.js', '--content', 'SELECT 1']).out, /skip:/);
+    // Commit-time event: the guard reads the file from the repo.
+    w(root, 'src/r.js', 'const q = "SELECT 2";\n');
+    assert.match(sh(root, 'node', [GLITE, 'guard', 'test', 'no-raw-sql', '--event', 'commit', '--path', 'src/r.js']).out, /deny:/);
+    assert.match(sh(root, 'node', [GLITE, 'status']).out, /guard test <id> --path <file> --content/);
+  } finally { g.done(); }
+});
+
+test('guard list and status say which clients a guardrail reaches', () => {
+  const g = guardedRepo();
+  try {
+    const noCodexHome = { CODEX_HOME: join(g.dir, 'no-codex-home') };
+    assert.match(sh(g.root, 'node', [GLITE, 'guard', 'list'], undefined, noCodexHome).out, /Tool-time guards reach: agy, claude, codex\. Commit and push/);
+    assert.equal(sh(g.root, 'node', [GLITE, 'uninstall']).code, 0);
+    assert.equal(sh(g.root, 'node', [GLITE, 'init', '--clients', 'claude']).code, 0);
+    const out = sh(g.root, 'node', [GLITE, 'status'], undefined, noCodexHome).out;
+    assert.match(out, /Tool-time guards reach: claude\. NOT installed for agy, codex: those clients run unguarded until commit/);
+  } finally { g.done(); }
+});
+
+test('shell writes (redirects, heredocs, tee) are seen by path guardrails at tool time', () => {
+  const rails = { guardrails: [{ ...GUARDRAILS.guardrails[0], match: { paths: ['src/**'], exclude: ['src/db/**'] } }] };
+  const g = guardedRepo({ guardrails: rails });
+  const { root } = g;
+  try {
+    const heredoc = "cat > src/users.sql <<'EOF'\nSELECT id FROM users;\nEOF";
+    assert.ok(denied(clientHook(root, 'claude', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: heredoc } })));
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: 'echo "SELECT 1" | tee src/q.sql' } } }).decision, 'deny');
+    assert.ok(denied(clientHook(root, 'codex', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: ['bash', '-lc', 'echo "SELECT 1" >> src/a.js'] } })));
+    // Allowed: into the excluded folder, or a shell command that writes nothing guarded.
+    assert.equal(clientHook(root, 'claude', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: heredoc.replace('src/users.sql', 'src/db/users.sql') } }), null);
+    assert.equal(clientHook(root, 'claude', { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'grep -r "SELECT" src > /dev/null' } }), null);
+    assert.equal(g.ran(), "tool:claude:src/users.sql\ntool:agy:src/q.sql\ntool:codex:src/a.js\n", "excluded and pathless shell commands start no guard");
+  } finally { g.done(); }
+});
+
+test('running glite next to an ordinary file write is not mistaken for tampering; writes into protected paths still are', () => {
+  const g = guardedRepo();
+  const { root } = g;
+  try {
+    const cmd = c => hook(root, { hookEventName: 'PreToolUse', toolCall: { name: 'run_command', args: { CommandLine: c } } });
+    const ok = [
+      "cat > src/db/users.js <<'EOF'\nexport const q = 1;\nEOF\nnode .glite/glite.mjs guard test no-raw-sql --path src/db/users.js",
+      'node .glite/glite.mjs guard list > guards.txt',
+      'node .glite/glite.mjs report 2>&1 | head -5',
+    ];
+    for (const c of ok) assert.equal(cmd(c).decision, 'allow', c);
+    const bad = [
+      'echo {} > .glite/guardrails.json',
+      'node .glite/glite.mjs report > .glite/plan.md',
+      'cat x >> .glite/guards/no-raw-sql.mjs',
+      'echo x > src/a.js; rm .glite/guardrails.json',
+      'node -e "require(\'fs\').writeFileSync(\'.glite/guardrails.json\', \'{}\')"',
+      'cp /tmp/x .glite/guards/no-raw-sql.mjs',
+      'P=.glite/guardrails.json; echo {} > $P',
+      'echo {} > `echo .glite/guardrails.json`',
+      'cd .glite && echo {} > ~/x; echo {} > guardrails.json*',
+      'cd .glite && echo {} > plan.json',
+      'cd .claude; echo x > settings.json',
+    ];
+    for (const c of bad) {
+      const r = cmd(c);
+      assert.equal(r.decision, 'deny', c);
+      assert.match(r.reason, /changed only by the person|refused/);
+    }
+    assert.match(cmd('echo {} > .glite/guardrails.json').reason, /Running glite itself is fine/);
+  } finally { g.done(); }
+});
+
+test('guard list says when Codex has glite hooks installed but not yet approved', () => {
+  const g = guardedRepo();
+  try {
+    const home = join(g.dir, 'codex-home');
+    mkdirSync(home);
+    w(home, 'config.toml', '[hooks.state]\n');
+    const list = () => sh(g.root, 'node', [GLITE, 'guard', 'list'], undefined, { CODEX_HOME: home }).out;
+    assert.match(list(), /Tool-time guards reach: agy, claude\. Codex: installed but NOT approved in Codex yet/);
+    w(home, 'config.toml', `[hooks.state."${join(g.root, '.codex', 'hooks.json')}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:x"\n`);
+    assert.match(list(), /Tool-time guards reach: agy, claude, codex\. Commit/);
+  } finally { g.done(); }
 });

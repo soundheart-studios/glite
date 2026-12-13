@@ -7,7 +7,7 @@
 // the trailer "Glite-Proof: <phase>" is reachable from HEAD.
 
 import { spawnSync } from 'node:child_process';
-import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, symlinkSync, writeFileSync, chmodSync, appendFileSync } from 'node:fs';
+import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync, chmodSync, appendFileSync } from 'node:fs';
 import { join, resolve, relative, isAbsolute, basename, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -22,8 +22,14 @@ const TRAILER = 'Glite-Proof';
 const PROTECTED_WORK = ['.glite/**', '.agents/**', '.claude/**', '.codex/**'];
 const PROTECTED = [...PROTECTED_WORK, '.git/**'];
 const ALL_CLIENTS = ['agy', 'claude', 'codex'];
-const BOOTSTRAP_WRITABLE = new Set([PLAN, PLAN_DOC, DRAFT_PLAN, DRAFT_DOC]);
-const GOVERNED_DRAFT_WRITABLE = new Set([DRAFT_PLAN, DRAFT_DOC]);
+const GUARDRAILS = '.glite/guardrails.json';
+const ADR_DIR = '.glite/adr';
+const GUARDS_DIR = '.glite/guards';
+const DRAFT_GUARDRAILS = `${DRAFT_DIR}/guardrails.json`;
+// Before anything is committed, the planner may write the plan and the rules
+// directly; once a plan or guardrails are committed, only drafts are writable.
+const BOOTSTRAP_WRITABLE = [PLAN, PLAN_DOC, GUARDRAILS, `${ADR_DIR}/**`, `${GUARDS_DIR}/**`, `${DRAFT_DIR}/**`];
+const GOVERNED_DRAFT_WRITABLE = [`${DRAFT_DIR}/**`];
 const HOOK_MARKER = '# glite-managed';
 const HOOK_BLOCK_START = '# glite-managed:start';
 const HOOK_BLOCK_END = '# glite-managed:end';
@@ -458,7 +464,7 @@ export function judge(root, base, tree, opts = {}) {
   const basePlan = planAtTree(root, base);
   const files = changed(root, base, tree);
   const allowMeta = process.env.GLITE_ALLOW_META === '1';
-  if (basePlan && files.length) {
+  if ((basePlan || committedGuardrails(root, base)) && files.length) {
     const meta = files.filter(f => matches(protectedWorkGlobs(root), f));
     if (meta.length && !allowMeta) {
       return { ok: false, reason: `protected glite/agent files cannot be changed without GLITE_ALLOW_META=1: ${meta.join(', ')}` };
@@ -496,6 +502,240 @@ export function judge(root, base, tree, opts = {}) {
   return p.ok
     ? { ok: true, phase: st.current, reason: `phase "${st.current.id}" proven: passes with the change, fails without it`, steps }
     : { ok: false, reason: `phase "${st.current.id}" is not proven`, steps };
+}
+
+// ---------- guardrails and ADRs ----------
+//
+// .glite/guardrails.json holds a project's standing rules; .glite/adr/ holds
+// the decisions behind them (same format as gmod's docs/adr). Every rule
+// records how strongly it is held (its level). Rules at `check` or `hook`
+// level name a command (`run`) that glite runs for every client and git:
+// it gets one normalized event as JSON on stdin; exit 0 allows, anything
+// else denies with its stderr as the reason. Rules at other levels are only
+// defined; glite delivers `prompt`-level ones in the routine it injects.
+
+const GUARD_LEVELS = ['prompt', 'skill', 'check', 'hook', 'sandbox'];
+const RUN_LEVELS = new Set(['check', 'hook']);
+const GUARD_ON = ['tool', 'commit', 'push'];
+const GUARD_TOOLS = ['write', 'shell'];
+const ADR_STATUS = ['proposed', 'accepted', 'superseded', 'deprecated'];
+const ADR_FILE_RE = /^(\d{4})-[a-z0-9][a-z0-9-]*\.md$/;
+const ID_RE = /^[a-z0-9][a-z0-9._-]*$/i;
+
+function parseJsonOrNull(text) { try { return JSON.parse(text); } catch { return null; } }
+
+// The guardrails committed at `rev` (the ones in force), or null.
+export function committedGuardrails(root, rev = 'HEAD') {
+  const r = git(['show', `${rev}:${GUARDRAILS}`], { cwd: root, allow: true });
+  if (!r.ok) return null;
+  const g = parseJsonOrNull(r.out);
+  return Array.isArray(g?.guardrails) ? g : null;
+}
+
+export function parseAdr(text) {
+  const m = String(text).match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+  const meta = {};
+  if (m) {
+    for (const line of m[1].split(/\r?\n/)) {
+      const kv = line.match(/^([a-z_]+):\s*(.*)$/i);
+      if (kv) meta[kv[1].toLowerCase()] = kv[2].trim();
+    }
+  }
+  const body = m ? m[2] : String(text);
+  const sections = {};
+  const parts = body.split(/^##\s+(.+?)\s*$/m);
+  for (let i = 1; i < parts.length; i += 2) sections[parts[i].toLowerCase()] = parts[i + 1].trim();
+  const rules = [...(sections.rules ?? '').matchAll(/^\s*[-*]\s*(must|should)\s*:\s*(.+?)\s*$/gim)]
+    .map(r => ({ level: r[1].toLowerCase(), text: r[2] }));
+  return { meta, sections, rules, frontmatter: Boolean(m) };
+}
+
+// files: [{ name, text }] from one or more ADR folders (later entries win).
+export function validateAdrs(files) {
+  const errors = [], warnings = [];
+  const byId = new Map();
+  for (const f of files) {
+    const fm = f.name.match(ADR_FILE_RE);
+    if (!fm) { errors.push(`adr/${f.name}: name must be NNNN-lowercase-slug.md`); continue; }
+    const a = parseAdr(f.text);
+    const label = `adr/${f.name}`;
+    if (!a.frontmatter) { errors.push(`${label}: needs a --- frontmatter block (id, title, status, scope)`); continue; }
+    if (a.meta.id !== fm[1]) errors.push(`${label}: frontmatter id "${a.meta.id ?? ''}" must match the file number ${fm[1]}`);
+    if (!a.meta.title) errors.push(`${label}: title is missing`);
+    if (!ADR_STATUS.includes(a.meta.status)) errors.push(`${label}: status must be one of ${ADR_STATUS.join(', ')}`);
+    if (!a.meta.scope) warnings.push(`${label}: no scope; say which files it governs (globs), or "**" if truly everything`);
+    if (!a.sections.context) errors.push(`${label}: "## Context" section is missing or empty`);
+    if (!a.sections.decision) errors.push(`${label}: "## Decision" section is missing or empty`);
+    if (!a.rules.length) errors.push(`${label}: "## Rules" needs at least one "- must: …" or "- should: …" line`);
+    byId.set(fm[1], { ...a, id: fm[1], file: f.name });
+  }
+  const ids = new Set(byId.keys());
+  for (const a of byId.values()) {
+    if (a.meta.supersedes && !ids.has(a.meta.supersedes)) errors.push(`adr/${a.file}: supersedes ${a.meta.supersedes}, which does not exist`);
+  }
+  return { errors, warnings, adrs: [...byId.values()], ids };
+}
+
+// Path-like token of a run command (the script it runs), if any.
+function runScript(run) {
+  for (const tok of String(run).split(/\s+/)) {
+    const t = tok.replace(/^['"]|['"]$/g, '');
+    if (t && !t.startsWith('-') && t.includes('/')) return t.replace(/^\.\//, '');
+  }
+  return null;
+}
+
+export function validateGuardrails(raw, opts = {}) {
+  const errors = [], warnings = [], gaps = [];
+  const adrs = opts.adrs ?? [];
+  const adrIds = new Set(adrs.map(a => a.id));
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.guardrails)) {
+    return { ok: false, errors: ['guardrails.json must be an object with a "guardrails" array'], warnings, gaps };
+  }
+  const seen = new Set();
+  const heldByAdr = new Map();
+  raw.guardrails.forEach((g, i) => {
+    const label = `guardrails[${i}]${g?.id ? ` ("${g.id}")` : ''}`;
+    if (!g || typeof g !== 'object') { errors.push(`${label}: must be an object`); return; }
+    if (typeof g.id !== 'string' || !ID_RE.test(g.id)) errors.push(`${label}: id must match ${ID_RE}`);
+    else if (seen.has(g.id)) errors.push(`${label}: duplicate id`);
+    else seen.add(g.id);
+    if (typeof g.rule !== 'string' || !g.rule.trim()) errors.push(`${label}: rule must say what must or should hold`);
+    if (!['must', 'should'].includes(g.strength)) errors.push(`${label}: strength must be "must" or "should"`);
+    if (!GUARD_LEVELS.includes(g.level)) errors.push(`${label}: level must be one of ${GUARD_LEVELS.join(', ')}`);
+    if (g.adr !== undefined) {
+      if (typeof g.adr !== 'string' || !/^\d{4}$/.test(g.adr)) errors.push(`${label}: adr must be a 4-digit ADR id such as "0003"`);
+      else if (!adrIds.has(g.adr)) errors.push(`${label}: adr ${g.adr} does not exist in ${ADR_DIR}/`);
+    }
+    const runs = RUN_LEVELS.has(g.level);
+    if (runs) {
+      if (typeof g.run !== 'string' || !g.run.trim()) errors.push(`${label}: level "${g.level}" needs run (the command glite runs)`);
+      if (!Array.isArray(g.on) || !g.on.length || g.on.some(o => !GUARD_ON.includes(o))) errors.push(`${label}: on must be a non-empty subset of ${GUARD_ON.join(', ')}`);
+      else if (g.level === 'hook' && !g.on.includes('tool')) warnings.push(`${label}: level "hook" but on has no "tool"; it only runs at ${g.on.join('/')}, which is level "check"`);
+      const script = typeof g.run === 'string' ? runScript(g.run) : null;
+      if (script && !script.startsWith('.glite/')) warnings.push(`${label}: runs ${script}, which is outside .glite/, so an agent could edit it; move it to ${GUARDS_DIR}/`);
+      if (g.fail !== undefined && !['closed', 'open'].includes(g.fail)) errors.push(`${label}: fail must be "closed" or "open"`);
+      if (g.timeoutSec !== undefined && (typeof g.timeoutSec !== 'number' || g.timeoutSec <= 0)) errors.push(`${label}: timeoutSec must be a positive number`);
+      const m = g.match ?? {};
+      if (typeof m !== 'object' || Array.isArray(m)) errors.push(`${label}: match must be an object`);
+      else {
+        for (const k of ['paths', 'exclude']) {
+          if (m[k] !== undefined && (!Array.isArray(m[k]) || m[k].some(x => typeof x !== 'string' || !x))) errors.push(`${label}: match.${k} must be an array of globs`);
+        }
+        if (m.tools !== undefined && (!Array.isArray(m.tools) || m.tools.some(t => !GUARD_TOOLS.includes(t)))) errors.push(`${label}: match.tools must be a subset of ${GUARD_TOOLS.join(', ')}`);
+        if (m.command !== undefined) { try { new RegExp(m.command); } catch (e) { errors.push(`${label}: match.command is not a valid regex: ${e.message}`); } }
+        if (m.paths?.length && !m.command && Array.isArray(g.on) && g.on.includes('tool') && (!m.tools || m.tools.includes('shell'))) {
+          if (!g.on.includes('commit')) warnings.push(`${label}: matches on paths only; at tool time glite sees files shell commands write with > >> or tee, but not cp, mv, sed -i or scripts. Add "commit" to on so the commit catches those`);
+        }
+      }
+    } else {
+      if (g.run !== undefined) errors.push(`${label}: run is only used at level check or hook; at "${g.level}" the rule is defined, not run`);
+      if (!g.lives_in) warnings.push(`${label}: say where a "${g.level}"-level rule is held (lives_in), e.g. CLAUDE.md, a skill, the sandbox config`);
+    }
+    if (g.strength === 'must' && (g.level === 'prompt' || g.level === 'skill')) {
+      gaps.push(`"${g.id}" is a must rule held only by a ${g.level}; a model can ignore it and nothing would show it${g.detects ? '' : '. Say how a break would be noticed (detects), or move it to check or hook'}`);
+    }
+    if (runs && g.adr) heldByAdr.set(g.adr, true);
+  });
+  for (const a of adrs) {
+    if (a.meta.status !== 'accepted') continue;
+    const musts = a.rules.filter(r => r.level === 'must').length;
+    if (musts && !heldByAdr.has(a.id)) gaps.push(`ADR ${a.id} (${a.meta.title}) has ${musts} must rule(s) and no check or hook guardrail pointing at it`);
+  }
+  return { ok: errors.length === 0, errors, warnings, gaps };
+}
+
+function readAdrFiles(dir) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter(n => n.endsWith('.md')).sort().map(name => ({ name, text: readFileSync(join(dir, name), 'utf8') }));
+}
+
+// Validate the guardrails and ADRs a folder would put in force. For a draft
+// folder, its ADRs are laid over the committed ones.
+export function validateMeta(root, dir = join(root, '.glite')) {
+  const isDraft = resolve(dir) === resolve(root, DRAFT_DIR);
+  const adrFiles = [
+    ...(isDraft ? readAdrFiles(join(root, ADR_DIR)) : []),
+    ...readAdrFiles(join(dir, 'adr')),
+  ];
+  const a = validateAdrs(adrFiles);
+  let gfile = join(dir, 'guardrails.json');
+  if (isDraft && !existsSync(gfile)) gfile = join(root, GUARDRAILS);
+  const out = { errors: [...a.errors], warnings: [...a.warnings], gaps: [], adrs: a.adrs, guardrails: null, present: adrFiles.length > 0 || existsSync(gfile) };
+  if (existsSync(gfile)) {
+    const raw = parseJsonOrNull(readFileSync(gfile, 'utf8'));
+    if (!raw) out.errors.push(`${relative(root, gfile)}: invalid JSON`);
+    else {
+      const g = validateGuardrails(raw, { adrs: a.adrs });
+      out.errors.push(...g.errors); out.warnings.push(...g.warnings); out.gaps.push(...g.gaps);
+      out.guardrails = raw;
+    }
+  } else if (a.adrs.length) {
+    for (const x of a.adrs) {
+      const musts = x.rules.filter(r => r.level === 'must').length;
+      if (x.meta.status === 'accepted' && musts) out.gaps.push(`ADR ${x.id} (${x.meta.title}) has ${musts} must rule(s) and no guardrails.json entry`);
+    }
+  }
+  out.ok = out.errors.length === 0;
+  return out;
+}
+
+function guardMatches(g, ev) {
+  if (!RUN_LEVELS.has(g.level) || typeof g.run !== 'string' || !g.run.trim()) return false;
+  if (!(g.on ?? []).includes(ev.event)) return false;
+  const m = g.match ?? {};
+  if (ev.event === 'tool' && m.tools?.length && !m.tools.includes(ev.tool)) return false;
+  const paths = (ev.paths ?? []).filter(p => !matches(m.exclude, p));
+  if (m.paths?.length && !paths.some(p => matches(m.paths, p))) return false;
+  if (!m.paths?.length && m.exclude?.length && ev.paths?.length && !paths.length) return false;
+  if (m.command) {
+    let re; try { re = new RegExp(m.command); } catch { return false; }
+    if (!ev.command || !re.test(ev.command)) return false;
+  }
+  return true;
+}
+
+function runGuard(cwd, g, ev) {
+  const secs = g.timeoutSec ?? 10;
+  const r = spawnSync('sh', ['-c', g.run], {
+    cwd, encoding: 'utf8', timeout: secs * 1000, maxBuffer: 16 << 20,
+    input: JSON.stringify({ ...ev, root: cwd, guard: { id: g.id, rule: g.rule, adr: g.adr ?? null } }),
+    env: cleanEnv({ GLITE_GUARD: g.id, GLITE_PROVING: '1' }),
+  });
+  const who = `guard "${g.id}"${g.adr ? ` (ADR ${g.adr})` : ''}`;
+  if (r.error || r.signal) {
+    const why = r.error?.code === 'ETIMEDOUT' || r.signal === 'SIGTERM' ? `timed out after ${secs}s` : `could not run (${r.error?.message ?? r.signal})`;
+    return g.fail === 'open'
+      ? { ok: true, warn: `${who} ${why}; allowed because its fail is "open"` }
+      : { ok: false, reason: `${who} ${why}, so it fails closed. Rule: ${g.rule}` };
+  }
+  if (r.status === 0) return { ok: true };
+  const msg = `${r.stderr ?? ''}`.trim() || `${r.stdout ?? ''}`.trim() || `exit ${r.status}`;
+  return { ok: false, reason: `${who} refused: ${msg.split('\n').slice(-6).join(' ')}. Rule: ${g.rule}` };
+}
+
+// Run every guardrail that matches ev, in order; the first refusal wins.
+export function runGuards(cfg, ev, cwd) {
+  const hits = (cfg?.guardrails ?? []).filter(g => guardMatches(g, ev));
+  const warns = [];
+  for (const g of hits) {
+    // A guard sees only the paths it is about: its exclusions are taken out.
+    const keep = p => !matches(g.match?.exclude, p);
+    const r = runGuard(cwd, g, { ...ev, paths: (ev.paths ?? []).filter(keep), ...(ev.writes ? { writes: ev.writes.filter(w => keep(w.path)) } : {}) });
+    if (r.warn) warns.push(r.warn);
+    if (!r.ok) return { ok: false, reason: r.reason, ran: hits.map(h => h.id), warns };
+  }
+  return { ok: true, ran: hits.map(h => h.id), warns };
+}
+
+// Guardrails at commit or push time run in a throwaway worktree holding
+// exactly the tree being judged, so they see what is committed, not the
+// working copy.
+function treeGuards(root, cfg, base, tree, event) {
+  if (!cfg) return { ok: true, ran: [], warns: [] };
+  const ev = { glite: 1, event, client: 'git', tool: null, toolName: null, paths: changed(root, base, tree), command: null, input: null, phase: phases(root)?.current?.id ?? null, base, tree };
+  if (!cfg.guardrails.some(g => guardMatches(g, ev))) return { ok: true, ran: [], warns: [] };
+  return withTree(root, committedPlan(root) ?? {}, tree, wt => runGuards(cfg, ev, wt));
 }
 
 // ---------- digest (read-only surface-area extraction) ----------
@@ -698,7 +938,14 @@ export function digest(root, opts = {}) {
 // pre-commit: judge the staged change; remember the verdict for commit-msg.
 function preCommit(root) {
   const tree = indexTree(root);
-  const v = judge(root, baseTree(root), tree);
+  const base = baseTree(root);
+  let v = judge(root, base, tree);
+  if (v.ok) {
+    const g = treeGuards(root, committedGuardrails(root), base, tree, 'commit');
+    for (const w of g.warns ?? []) process.stderr.write(`glite: ${w}\n`);
+    if (!g.ok) v = { ...v, ok: false, phase: null, reason: g.reason };
+    else if (g.ran?.length) v = { ...v, steps: [...(v.steps ?? []), `pass: guardrails ${g.ran.join(', ')}`] };
+  }
   writeFileSync(join(stateDir(root), 'verdict.json'), JSON.stringify({ tree, phase: v.phase?.id ?? null, ok: v.ok }));
   if (v.steps?.length) process.stderr.write(v.steps.map(s => `glite: ${s}`).join('\n') + '\n');
   if (!v.ok) { process.stderr.write(`glite: commit refused: ${v.reason}\n`); return 1; }
@@ -847,6 +1094,15 @@ function prePush(root, stdin) {
         return 1;
       }
     }
+    if (shas.length) {
+      const fp = git(['rev-parse', '-q', '--verify', `${shas[0]}^`], { cwd: root, allow: true });
+      const baseRev = fp.ok ? fp.out : null;
+      const cfg = (baseRev && committedGuardrails(root, baseRev)) || committedGuardrails(root, localSha);
+      const g = treeGuards(root, cfg, baseRev ? baseTree(root, baseRev) : emptyTree(root), baseTree(root, localSha), 'push');
+      for (const w of g.warns ?? []) process.stderr.write(`glite: ${w}\n`);
+      if (!g.ok) { process.stderr.write(`glite: push refused: ${g.reason}\n`); return 1; }
+      if (g.ran?.length) process.stderr.write(`glite: pass: guardrails ${g.ran.join(', ')}\n`);
+    }
   }
   return 0;
 }
@@ -868,7 +1124,8 @@ const BYPASS = [
 const GIT_COMMIT_CMD = /\bgit\b[^|;&\r\n]*\bcommit\b/;
 const GIT_STEP = String.raw`git\s+(add|commit|push|status|log|diff|show)\b[^;|&<>\x60$\r\n]*`;
 const GIT_ONLY = new RegExp(`^${GIT_STEP}(?:[ \\t]*&&[ \\t]*${GIT_STEP})*$`);
-const PROTECTED_MENTION = /(\.git\/hooks|\.git\/glite|\.glite\/|\.agents\/|\.claude\/|\.codex\/)/;
+// A protected folder named with or without its slash (`cd .glite && ...` too).
+const PROTECTED_MENTION = /(\.git\/hooks|\.git\/glite|\.(?:glite|agents|claude|codex)(?=[\/\s'"`;&|)]|$))/;
 const MUTATING = /(>|\brm\b|\bmv\b|\bcp\b|\bsed\s+-i|\btee\b|\bchmod\b|\bln\b|\btruncate\b|\bperl\s+-[a-z]*i|writeFile|open\()/;
 
 function stripBenignRedirects(cmd) {
@@ -877,11 +1134,23 @@ function stripBenignRedirects(cmd) {
     .replace(/=>|->|>=/g, ' ');
 }
 
+// Redirects into unprotected files are not what the protection is about:
+// `node .glite/glite.mjs guard test ... > out.txt` or a heredoc into src/
+// next to a glite command must not read as tampering. Redirects into a
+// protected path stay, so they still count as mutating.
+function stripSafeRedirects(root, cmd) {
+  const re = protectedMentionRe(root);
+  // After a cd/pushd, a relative target could be inside a protected folder: strip nothing.
+  if (/\b(?:cd|pushd)\b/.test(cmd)) return cmd;
+  // Only a plain literal path is known to be safe; $VAR, `...`, ~ or globs could name anything.
+  return cmd.replace(/(?:[0-9]?|&)>>?\|?\s*(['"]?)([^\s;&|<>'"()]+)\1/g, (m, _q, target) => (re.test(target) || /[$`~*?[\]{}\\]/.test(target) ? m : ' '));
+}
+
 function protectedMentionRe(root) {
   const { repoRel } = resolveHooksDir(root);
   if (!repoRel) return PROTECTED_MENTION;
   const esc = repoRel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(\\.git\\/hooks|\\.git\\/glite|\\.glite\\/|\\.agents\\/|\\.claude\\/|\\.codex\\/|${esc}(?:\\/|$|\\s|['"]))`);
+  return new RegExp(`(\\.git\\/hooks|\\.git\\/glite|\\.(?:glite|agents|claude|codex)(?=[\\/\\s'"\`;&|)]|$)|${esc}(?:\\/|$|\\s|['"]))`);
 }
 
 // Extract all file paths touched by a Codex `apply_patch` payload.
@@ -909,14 +1178,22 @@ function relPath(root, p, cwd) {
   return r.startsWith('..') ? null : r.split('\\').join('/');
 }
 
-function checkShell(root, cmd, opts = {}) {
+// What governs this repo right now: committed phases, committed guardrails,
+// or neither yet (bootstrap: initialized, the person is still planning).
+function governance(root) {
   const st = phases(root);
-  const bootstrap = !st && isInitialized(root);
-  if (!st && !bootstrap) return { decision: 'allow' };
+  const guards = committedGuardrails(root);
+  const bootstrap = !st && !guards && isInitialized(root);
+  return { st, guards, bootstrap, governed: Boolean(st || guards || bootstrap) };
+}
+
+function checkShell(root, cmd, opts = {}) {
+  const { st, bootstrap, governed } = governance(root);
+  if (!governed) return { decision: 'allow' };
   const s = String(cmd ?? '');
   for (const [re, what] of BYPASS) if (re.test(s)) return { decision: 'deny', reason: `glite: refused, ${what}. Commits go through the git hooks, which prove the phase.` };
   if (bootstrap && GIT_COMMIT_CMD.test(s)) return { decision: 'deny', reason: 'glite: refused, no plan is committed yet. Ask the person to review .glite/plan.json and run `glite apply-plan` (or `git commit`) from their terminal.' };
-  if (protectedMentionRe(root).test(s) && MUTATING.test(stripBenignRedirects(s))) return { decision: 'deny', reason: "glite: refused, the plan, the hooks and glite's records are changed only by the person." };
+  if (protectedMentionRe(root).test(s) && MUTATING.test(stripSafeRedirects(root, stripBenignRedirects(s)))) return { decision: 'deny', reason: "glite: refused, this command changes files and names a protected path (.glite/, .agents/, .claude/, .codex/, .git/); the plan, guardrails and hooks are changed only by the person. Running glite itself is fine: run `node .glite/glite.mjs ...` as its own command, and write your files in a separate command." };
   // agy's sandbox keeps the agent out of .git (hooks and .git/glite included).
   // Leaving the sandbox is allowed only for plain git bookkeeping/push.
   if (opts.bypassSandbox && !GIT_ONLY.test(s.trim())) return { decision: 'deny', reason: 'glite: refused, only plain `git add/commit/push/status/log/diff/show` may run outside the sandbox.' };
@@ -924,14 +1201,13 @@ function checkShell(root, cmd, opts = {}) {
 }
 
 function checkWritePaths(root, paths, cwd) {
-  const st = phases(root);
-  const bootstrap = !st && isInitialized(root);
-  if (!st && !bootstrap) return { decision: 'allow' };
+  const { st, bootstrap, governed } = governance(root);
+  if (!governed) return { decision: 'allow' };
   for (const p of paths) {
     const rel = relPath(root, p, cwd);
     if (rel === null) continue;
-    if (bootstrap && BOOTSTRAP_WRITABLE.has(rel)) continue;
-    if (st && GOVERNED_DRAFT_WRITABLE.has(rel)) continue;
+    if (bootstrap && matches(BOOTSTRAP_WRITABLE, rel)) continue;
+    if (!bootstrap && matches(GOVERNED_DRAFT_WRITABLE, rel)) continue;
     if (matches(protectedAllGlobs(root), rel)) return { decision: 'deny', reason: `glite: refused, ${rel} is the plan, a hook or glite's records; only the person changes those.` };
     if (st) {
       const g = governs(st, rel);
@@ -941,11 +1217,105 @@ function checkWritePaths(root, paths, cwd) {
   return { decision: 'allow' };
 }
 
+// Files a shell command visibly writes: redirects (> >> &>) and tee targets.
+// Best effort; anything else (cp, sed -i, a script) is caught at commit.
+export function shellWritePaths(cmd) {
+  const s = String(cmd ?? '').replace(/<<-?\s*(['"]?)(\w+)\1[\s\S]*?^\s*\2\s*$/gm, ' ');
+  const out = new Set();
+  for (const m of s.matchAll(/(?:^|[^<>&0-9])(?:[0-9]?|&)>>?\|?\s*(?!&)(['"]?)([^\s;&|<>'"()]+)\1/g)) out.add(m[2]);
+  for (const m of s.matchAll(/\btee\s+((?:-[a-z]+\s+)*)([^\s;&|<>]+(?:\s+[^\s;&|<>-][^\s;&|<>]*)*)/g)) for (const f of m[2].split(/\s+/)) out.add(f.replace(/^['"]|['"]$/g, ''));
+  return [...out].filter(f => f && !/^\/dev\//.test(f) && f !== 'NUL');
+}
+
+// Split a shell command on ; && || and newlines, outside quotes.
+function shellSegments(cmd) {
+  const segs = [];
+  let cur = '', q = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (q) { cur += c; if (c === q && cmd[i - 1] !== '\\') q = null; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    if (c === ';' || c === '\n' || ((c === '&' || c === '|') && cmd[i + 1] === c)) {
+      segs.push(cur); cur = '';
+      if (c !== ';' && c !== '\n') i++;
+      continue;
+    }
+    cur += c;
+  }
+  segs.push(cur);
+  return segs;
+}
+
+// What a shell command writes, file by file, with the content when it is
+// visible in the command: heredocs (cat/tee > f <<EOF) and echo/printf
+// redirects. Other targets (> from a program, tee) come with content null.
+export function shellWrites(cmd) {
+  const text = String(cmd ?? '');
+  const writes = [];
+  const targetIn = line => {
+    const r = line.match(/(?:^|[^<>&0-9])(?:[0-9]?|&)>>?\|?\s*(['"]?)([^\s;&|<>'"()]+)\1/);
+    if (r) return r[2];
+    const t = line.match(/\btee\s+(?:-[a-z]+\s+)*([^\s;&|<>]+)/);
+    return t ? t[1].replace(/^['"]|['"]$/g, '') : null;
+  };
+  const rest = text.replace(/([^\n]*?)<<-?\s*(['"]?)(\w+)\2([^\n]*)\n([\s\S]*?)\n[ \t]*\3[ \t]*(?=\n|$)/g, (m, head, _q, _tag, tail, body) => {
+    const target = targetIn(`${head} ${tail}`);
+    if (target) writes.push({ path: target, content: body });
+    return `${head.replace(/>>?\|?\s*\S+/g, ' ')} ${tail.replace(/>>?\|?\s*\S+/g, ' ')}`;
+  });
+  for (const seg of shellSegments(rest)) {
+    const e = seg.match(/^\s*(?:echo|printf)\s+([\s\S]*?)\s*(?:[0-9]?|&)>>?\s*(['"]?)([^\s;&|<>'"()]+)\2\s*$/);
+    if (e) { writes.push({ path: e[3], content: e[1] }); continue; }
+    for (const f of shellWritePaths(seg)) writes.push({ path: f, content: null });
+  }
+  return writes.filter(w => w.path && !/^\/dev\//.test(w.path) && w.path !== 'NUL');
+}
+
+// What a file tool writes, file by file. Edits carry the new text only.
+function toolWrites(t) {
+  const i = t.input ?? {};
+  if (t.toolName === 'apply_patch') {
+    const out = [];
+    const patch = String(i.command ?? i.input ?? i.patch ?? '');
+    for (const part of patch.split(/^(?=\*\*\* (?:Add|Update|Delete) File: )/m)) {
+      const h = part.match(/^\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$/m);
+      if (!h) continue;
+      const moved = part.match(/^\*\*\* Move to: (.+?)\s*$/m);
+      const added = part.split('\n').filter(l => l.startsWith('+')).map(l => l.slice(1)).join('\n');
+      out.push({ path: moved ? moved[1] : h[1], content: added });
+    }
+    return out;
+  }
+  const content = i.content ?? i.Content ?? i.new_string ?? i.CodeContent ?? i.ReplacementContent
+    ?? (Array.isArray(i.edits) ? i.edits.map(e => e.new_string ?? '').join('\n') : null)
+    ?? (Array.isArray(i.ReplacementChunks) ? i.ReplacementChunks.map(c => c.ReplacementContent ?? '').join('\n') : null);
+  return (t.paths ?? []).map(p => ({ path: p, content: typeof content === 'string' ? content : null }));
+}
+
+// After glite's own rules allow a tool call, the project's guardrails get a
+// say. Every client's call is turned into the same event first.
+function toolGuards(root, client, t) {
+  const cfg = committedGuardrails(root);
+  if (!cfg) return { decision: 'allow' };
+  const writes = (t.tool === 'shell' ? shellWrites(t.command) : toolWrites(t))
+    .map(w => ({ ...w, path: relPath(root, w.path, t.cwd) })).filter(w => w.path !== null);
+  const paths = [...new Set(writes.map(w => w.path))];
+  const ev = { glite: 1, event: 'tool', client, tool: t.tool, toolName: t.toolName, paths, writes, command: t.command ?? null, input: t.input ?? null, phase: phases(root)?.current?.id ?? null };
+  const r = runGuards(cfg, ev, root);
+  return r.ok ? { decision: 'allow' } : { decision: 'deny', reason: `glite: refused by a project guardrail: ${r.reason}. Fix the work to follow the rule; if the rule looks wrong, ask the person instead of working around it.` };
+}
+
+// Shared by the adapters: glite's checks, then the project's guardrails.
+function checkTool(root, client, t) {
+  const own = t.tool === 'shell' ? checkShell(root, t.command ?? '', { bypassSandbox: t.bypassSandbox }) : checkWritePaths(root, t.paths ?? [], t.cwd);
+  return own.decision === 'deny' ? own : toolGuards(root, client, t);
+}
+
 export function agyPreToolUse(root, ev) {
   const name = ev.toolCall?.name ?? '';
   const args = ev.toolCall?.args ?? {};
-  if (name === 'run_command') return checkShell(root, args.CommandLine ?? args.command ?? '', { bypassSandbox: Boolean(args.BypassSandbox) });
-  if (WRITE_TOOLS.test(name)) return checkWritePaths(root, [args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path], ev.cwd);
+  if (name === 'run_command') return checkTool(root, 'agy', { tool: 'shell', toolName: name, command: args.CommandLine ?? args.command ?? '', bypassSandbox: Boolean(args.BypassSandbox), input: args, cwd: ev.cwd });
+  if (WRITE_TOOLS.test(name)) return checkTool(root, 'agy', { tool: 'write', toolName: name, paths: [args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path], input: args, cwd: ev.cwd });
   return { decision: 'allow' };
 }
 
@@ -996,9 +1366,27 @@ export function report(root) {
   return lines.join('\n');
 }
 
+// The project's committed rules, as the agent should hear them. Prompt-level
+// rules are delivered here (that is what holds them); rules that run are
+// listed so a refusal is no surprise.
+export function guardrailsNote(root) {
+  const cfg = committedGuardrails(root);
+  if (!cfg?.guardrails?.length) return '';
+  const said = cfg.guardrails.filter(g => g.level === 'prompt');
+  const run = cfg.guardrails.filter(g => RUN_LEVELS.has(g.level));
+  const lines = ['', `Project guardrails (${GUARDRAILS}, set by the person):`];
+  for (const g of said) lines.push(`- ${g.strength === 'must' ? 'MUST' : 'should'}: ${g.rule}${g.adr ? ` (ADR ${g.adr})` : ''}`);
+  if (run.length) lines.push(`- Enforced by checks that run on ${[...new Set(run.flatMap(g => g.on ?? []))].join('/')}: ${run.map(g => `${g.id} (${g.rule})`).join('; ')}.`);
+  lines.push('A refusal from a guardrail is a project rule: fix the work to follow it, or ask the person if it seems wrong. Never work around it.');
+  if (run.length) lines.push(`To check a guard yourself, run \`node .glite/glite.mjs guard test <id> --path <file> --content '<text>'\` (or \`--command '<cmd>'\`). Running a guard script directly fails: it expects the event glite sends on stdin.`);
+  return lines.join('\n');
+}
+
 export function routine(root, opts = {}) {
   const client = opts.client ?? 'agy';
   const st = phases(root);
+  const note = guardrailsNote(root);
+  if (!st && note) return `glite governs this repository with project guardrails and no phase plan.${note}`;
   if (!st) {
     if (!isInitialized(root)) return null;
     if (existsSync(join(root, PLAN)) || existsSync(join(root, DRAFT_PLAN))) {
@@ -1007,11 +1395,11 @@ export function routine(root, opts = {}) {
     return `glite is initialized here with no committed plan yet. Run \`/glite-plan\` (or follow the \`glite-plan\` skill) to interview the user and write \`${PLAN}\` + \`${PLAN_DOC}\`, validate with \`node .glite/glite.mjs validate\`, and ask the user to approve and commit it with \`glite apply-plan\`. Do not commit the plan yourself.`;
   }
   const list = st.all.map(p => `- ${st.done.has(p.id) ? '[done]' : p === st.current ? '[CURRENT]' : '[later]'}${p.checkpoint ? ' [checkpoint]' : ''} ${p.id}${p.goal ? `: ${p.goal}` : ''} (files ${p.files.join(', ')}; tests ${p.tests.join(', ') || 'none'}; check \`${p.check}\`)`).join('\n');
-  if (!st.current) return `glite: every phase is done.\n${list}${client === 'agy' ? '\nIf you are tracking phases with `update_steps`, mark all phases done.' : ''}`;
+  if (!st.current) return `glite: every phase is done.\n${list}${client === 'agy' ? '\nIf you are tracking phases with `update_steps`, mark all phases done.' : ''}${note}`;
   const cpNote = st.current.checkpoint ? ` Phase "${st.current.id}" is a checkpoint: once committed, summarize progress and stop for user review.` : '';
   const docNote = existsSync(join(root, PLAN_DOC)) ? ` Read \`${PLAN_DOC}\` before editing — it holds the locked decisions, non-goals, and design specs.` : '';
   const trackNote = client === 'agy' ? ' Mirror the phases above in `update_steps` (done / in_progress / pending) and update it as each phase is committed so the user sees live progress.' : '';
-  return `glite governs this repository. Phases run in order; only the current one may be worked on.\n${list}\n\nCurrent phase: "${st.current.id}".${cpNote}${docNote}${trackNote} Routine: 1) write a test for it (in its tests) that fails now; 2) run \`${st.current.check}\` and see it fail; 3) write the code (in its files) until it passes; 4) commit with plain \`git add -A && git commit -m "<phase>: <what>"\`. The commit hook proves the phase: the check must pass with your change and fail with the code put back. If a commit is refused, read why and fix the work; never bypass hooks or edit .glite/, .agents/, .claude/, .codex/ or .git/.`;
+  return `glite governs this repository. Phases run in order; only the current one may be worked on.\n${list}\n\nCurrent phase: "${st.current.id}".${cpNote}${docNote}${trackNote} Routine: 1) write a test for it (in its tests) that fails now; 2) run \`${st.current.check}\` and see it fail; 3) write the code (in its files) until it passes; 4) commit with plain \`git add -A && git commit -m "<phase>: <what>"\`. The commit hook proves the phase: the check must pass with your change and fail with the code put back. If a commit is refused, read why and fix the work; never bypass hooks or edit .glite/, .agents/, .claude/, .codex/ or .git/.${note}`;
 }
 
 export function checkStop(root, sessionKey = 'none', client = 'agy') {
@@ -1101,8 +1489,8 @@ export function claude(root, ev) {
     const name = ev.tool_name ?? '';
     const input = ev.tool_input ?? {};
     let res = { decision: 'allow' };
-    if (name === 'Bash') res = checkShell(root, input.command ?? '');
-    else if (CLAUDE_WRITE_TOOLS.test(name)) res = checkWritePaths(root, [input.file_path ?? input.notebook_path ?? input.path], ev.cwd);
+    if (name === 'Bash') res = checkTool(root, 'claude', { tool: 'shell', toolName: name, command: input.command ?? '', input, cwd: ev.cwd });
+    else if (CLAUDE_WRITE_TOOLS.test(name)) res = checkTool(root, 'claude', { tool: 'write', toolName: name, paths: [input.file_path ?? input.notebook_path ?? input.path], input, cwd: ev.cwd });
     if (res.decision === 'deny') {
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: res.reason } };
     }
@@ -1131,12 +1519,12 @@ export function codex(root, ev) {
     let res = { decision: 'allow' };
     if (name === 'Bash' || name === 'shell' || name === 'exec_command') {
       const cmd = Array.isArray(input.command) ? input.command.join(' ') : (input.command ?? input.cmd ?? '');
-      res = checkShell(root, cmd);
+      res = checkTool(root, 'codex', { tool: 'shell', toolName: name, command: cmd, input, cwd: ev.cwd });
     } else if (name === 'apply_patch') {
       const text = input.command ?? input.input ?? input.patch ?? '';
-      res = checkWritePaths(root, patchPaths(text), ev.cwd);
+      res = checkTool(root, 'codex', { tool: 'write', toolName: name, paths: patchPaths(text), input, cwd: ev.cwd });
     } else if (CLAUDE_WRITE_TOOLS.test(name) || WRITE_TOOLS.test(name)) {
-      res = checkWritePaths(root, [input.file_path ?? input.path ?? input.Path], ev.cwd);
+      res = checkTool(root, 'codex', { tool: 'write', toolName: name, paths: [input.file_path ?? input.path ?? input.Path], input, cwd: ev.cwd });
     }
     if (res.decision === 'deny') {
       return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: res.reason } };
@@ -1186,8 +1574,10 @@ Then pause and present this 4-part Checkpoint Brief before starting the next pha
 3. **Fresh-eyes audit & where to look** — the \`research\` subagent's unplanned choices/shortcuts/drift check vs \`.glite/plan.md\`, confirmation that non-goals held, and **2–3 clickable \`file:line\` links** to the core logic worth reading directly.
 4. **Next up** — the next \`phase.id\`, then pause for \`"go on"\` or course corrections.
 
-If a commit or a tool call is refused, read the reason and fix the work. Never skip hooks
-(\`--no-verify\`), and never edit \`.glite/\`, \`.agents/\` or \`.git/\`.
+If a commit or a tool call is refused, read the reason and fix the work. A refusal that names a
+project guardrail (\`.glite/guardrails.json\`, with its ADR in \`.glite/adr/\`) is a rule the person set:
+follow it, or ask them if it looks wrong. Never skip hooks (\`--no-verify\`), and never edit
+\`.glite/\`, \`.agents/\` or \`.git/\`.
 `;
 
 const STATUS_SKILL = `---
@@ -1257,6 +1647,20 @@ concepts:
 write_policy:
   free:    read-only inspection and plan validation
   confirm: plans, definitions, and protected metadata require user confirmation
+decision:   # an ADR in .glite/adr/NNNN-slug.md; same fields as gmod's docs/adr
+  fields:   id, title, status (proposed|accepted|superseded|deprecated), scope (globs), supersedes, date
+  sections: Context, Decision, Rules ("- must: ..." / "- should: ...")
+guardrail:  # an entry in .glite/guardrails.json
+  rule:     what must or should hold
+  strength: must | should
+  level:    prompt | skill | check | hook | sandbox   # weakest -> strongest
+  lives_in: where a prompt/skill/sandbox rule is held (CLAUDE.md, a skill, sandbox config)
+  detects:  how a break would show up, or none
+  run:      for check/hook only, the command glite runs (keep it in .glite/guards/)
+  rules:
+    - pick the strongest level that is cheap; don't ask a model not to do what a hook can block
+    - a must rule held only by a prompt or skill is a gap; record it as one, don't hide it
+    - defining a rule does not force wiring it; its level is what is honest
 `;
 
 const PLAN_SKILL = `---
@@ -1309,6 +1713,83 @@ Never leave interview decisions stranded in chat. Write \`.glite/plan.md\` (or \
 1. Validate both artifacts together via \`node .glite/glite.mjs validate\` (or \`node .glite/glite.mjs validate .glite/draft/plan.json\` for an update) and fix all errors/warnings — every \`phase.id\` in \`plan.json\` must appear in \`plan.md\`.
 2. Show the user the \`Worth & Objective\` summary, any remaining \`basis: assumed\` items, the paired plan artifacts, and tell them to run \`glite apply-plan\` from their terminal to approve and commit it.
 3. Wait for explicit confirmation. Never run \`glite apply-plan\`, commit the plan yourself, or start implementing phases until the user approves and commits the plan.
+
+## 6. Standing rules (optional)
+If the interview surfaced decisions that must hold beyond this plan (a boundary, a library, a data format), offer the \`glite-guardrails\` interview to record them as ADRs and guardrails in the same draft, so \`glite apply-plan\` approves both together.
+`;
+
+const GUARDRAILS_SKILL = `---
+name: glite-guardrails
+description: Help the user turn the decisions they already hold into ADRs and guardrails (.glite/adr/, .glite/guardrails.json), each with an honest enforcement level, through a short interview that says why each question is asked. Use when the user runs /glite-guardrails, asks to set up guardrails, rules, ADRs or architecture decisions, or wants agents prevented from undoing a decision.
+---
+
+# glite-guardrails
+
+Never write production code here. You write drafts; the person approves them with \`glite apply-plan\`.
+
+## Open with the why (say this, in your own words)
+"These questions turn decisions you already hold into rules agents can't quietly break. Each answer decides where a rule lives and how strongly it is held: from a line in a prompt (weakest) to a check that blocks the commit or the tool call (strongest). Skip any you don't have an answer for; skipping is recorded, not guessed."
+
+## 1. Silent recon first
+Read the repo before asking: README, CLAUDE.md / AGENTS.md, lint and CI config, existing \`.glite/adr/\` and \`.glite/guardrails.json\`, and any existing hooks. Propose candidates you found (basis: observed) so the person confirms rather than invents. Follow [references/ontology.yaml](../glite-plan/references/ontology.yaml) (\`decision\`, \`guardrail\`).
+
+## 2. The interview
+Ask 1–3 at a time, each with a (Recommended) answer, and show the "why" line with each question.
+
+| # | Question | Why we ask (show this) | Becomes |
+|---|---|---|---|
+| 1 | Which decisions would hurt if an agent quietly reversed them? | Only decisions worth protecting become ADRs; the rest is noise that dilutes the ones that matter. | ADR candidates |
+| 2 | Which files does each one apply to? | A rule without a scope is applied everywhere or nowhere. Scope is also the blast radius. | ADR \`scope\`, guard \`match.paths\` |
+| 3 | Must or should? | A must needs enforcement; a should can stay as guidance. This decides how much machinery it earns. | \`strength\` |
+| 4 | How would you notice it was broken? | If nothing would show it, the rule is unenforced today. The answer usually names the check or hook to write. | \`detects\` |
+| 5 | What's the cheapest strong way to hold it: prompt, skill, check, hook, sandbox? | Don't ask a model not to do what code can block. Cheap and strong beats strong and slow. | \`level\`, \`lives_in\` / \`run\` |
+| 6 | What should it explicitly still allow? | A guard that blocks legitimate work gets turned off. Naming the allowed cases keeps it trusted. | \`match.exclude\` |
+| 7 | What would make you revisit it? | Decisions age. Naming the trigger keeps history (supersedes) instead of silent edits. | ADR Context |
+
+Levels, weakest to strongest: \`prompt\` (glite says it to the agent every session), \`skill\` (in a skill's instructions), \`check\` (a command run at commit/push), \`hook\` (a command run before the tool call, in agy, Claude Code and Codex alike), \`sandbox\` (the client's own permissions). A must rule left at prompt or skill is fine if the person chooses it; it is listed as a gap.
+
+## 3. Write drafts
+Where to write: if nothing is committed yet (no \`.glite/plan.json\` or \`.glite/guardrails.json\` in HEAD), write \`.glite/adr/\`, \`.glite/guardrails.json\` and \`.glite/guards/\` directly; otherwise write the same paths under \`.glite/draft/\`.
+
+ADR (\`adr/NNNN-lowercase-slug.md\`, same format as gmod):
+\`\`\`
+---
+id: 0001
+title: All SQL goes through the repository layer
+status: accepted
+scope: src/**
+date: YYYY-MM-DD
+---
+
+## Context
+Why this was decided, and what would make us revisit it.
+
+## Decision
+What we do.
+
+## Rules
+- must: No module outside src/db/ builds SQL strings
+- should: Queries are named after what they return
+\`\`\`
+
+Guardrail (\`guardrails.json\`):
+\`\`\`json
+{ "guardrails": [
+  { "id": "no-raw-sql", "adr": "0001", "rule": "No SQL strings outside src/db/",
+    "strength": "must", "level": "hook", "detects": "the guard script greps the change",
+    "on": ["tool", "commit"], "match": { "paths": ["src/**"], "exclude": ["src/db/**"] },
+    "run": "sh .glite/guards/no-raw-sql.sh", "fail": "closed", "timeoutSec": 10 },
+  { "id": "tone", "rule": "User-facing errors say what to do next", "strength": "should",
+    "level": "prompt", "lives_in": "glite routine" }
+]}
+\`\`\`
+
+A guard script (in \`guards/\`) reads one JSON event on stdin: \`{event: tool|commit|push, client, tool: write|shell, toolName, paths, command, input, phase, root, guard}\`. At tool time \`input\` is the raw tool input (new content included) and \`root\` is the repo; at commit/push \`root\` is a checkout of exactly what is being committed. Exit 0 to allow; exit non-zero to refuse, printing the reason on stderr. Keep scripts fast and dependency-free.
+
+## 4. Validate and hand over
+1. Run \`node .glite/glite.mjs validate\` (or \`validate .glite/draft/plan.json\`) and fix every ERROR. Read the GAP lines back to the person; they are choices to confirm, not errors.
+2. Try each guard with one event it should refuse and one it should allow: \`node .glite/glite.mjs guard test <id> --path src/x.js --content '...'\` (or \`--command '...'\`, \`--event commit\`). Don't run a guard script directly: it expects the event glite sends on stdin.
+3. Show \`node .glite/glite.mjs guard list\`, then tell the person to run \`glite apply-plan\` from their terminal. Never apply or commit it yourself.
 `;
 
 function escapeRe(s) {
@@ -1421,6 +1902,8 @@ function writeSkills(skillsRoot) {
   mkdirSync(join(skillsRoot, 'glite-status'), { recursive: true });
   mkdirSync(join(skillsRoot, 'glite-review'), { recursive: true });
   mkdirSync(join(skillsRoot, 'glite-plan', 'references'), { recursive: true });
+  mkdirSync(join(skillsRoot, 'glite-guardrails'), { recursive: true });
+  writeFileSync(join(skillsRoot, 'glite-guardrails', 'SKILL.md'), GUARDRAILS_SKILL);
   writeFileSync(join(skillsRoot, 'glite', 'SKILL.md'), SKILL);
   writeFileSync(join(skillsRoot, 'glite-status', 'SKILL.md'), STATUS_SKILL);
   writeFileSync(join(skillsRoot, 'glite-review', 'SKILL.md'), REVIEW_SKILL);
@@ -1522,7 +2005,7 @@ export function init(root, opts = {}) {
   const nextStep = existsSync(join(root, PLAN))
     ? 'Review .glite/plan.json, then run `glite apply-plan` (or `git add -A && git commit -m "plan"`) to activate.'
     : 'Next: launch `agy`, `claude`, or `codex` here and run `/glite-plan` (or create `.glite/plan.json`), then run `glite apply-plan` to lock and commit it.';
-  return `glite set up in ${root}: .git/glite/glite.mjs, ${installedClients.join(', ')}, skills ({glite,glite-status,glite-review,glite-plan}), ${hookSummary}.\n${nextStep}`;
+  return `glite set up in ${root}: .git/glite/glite.mjs, ${installedClients.join(', ')}, skills ({glite,glite-status,glite-review,glite-plan,glite-guardrails}), ${hookSummary}.\n${nextStep}`;
 }
 
 export function uninstall(root, opts = {}) {
@@ -1555,7 +2038,7 @@ export function uninstall(root, opts = {}) {
   unmergeHookFile(join(root, '.claude', 'settings.json'), 'claude');
   unmergeHookFile(join(root, '.codex', 'hooks.json'), 'codex');
   for (const base of ['.agents', '.claude']) {
-    for (const s of ['glite', 'glite-status', 'glite-review', 'glite-plan']) {
+    for (const s of ['glite', 'glite-status', 'glite-review', 'glite-plan', 'glite-guardrails']) {
       rmSync(join(root, base, 'skills', s), { recursive: true, force: true });
     }
     removeIfEmpty(join(root, base, 'skills'));
@@ -1565,9 +2048,9 @@ export function uninstall(root, opts = {}) {
   rmSync(join(root, '.glite', 'glite.mjs'), { force: true });
   rmSync(join(root, DRAFT_DIR), { recursive: true, force: true });
   const kept = [];
-  for (const f of [PLAN, PLAN_DOC]) {
+  for (const f of [PLAN, PLAN_DOC, GUARDRAILS, ADR_DIR, GUARDS_DIR]) {
     if (!existsSync(join(root, f))) continue;
-    if (opts.purge) rmSync(join(root, f), { force: true });
+    if (opts.purge) rmSync(join(root, f), { recursive: true, force: true });
     else kept.push(f);
   }
   removeIfEmpty(join(root, '.glite'));
@@ -1577,6 +2060,20 @@ export function uninstall(root, opts = {}) {
   parts.push('removed .git/glite, agent hook entries (.agents/.claude/.codex), .glite/glite.mjs');
   if (kept.length) parts.push(`kept ${kept.join(', ')} (pass --purge to remove)`);
   return `glite uninstalled from ${root}: ${parts.join('; ')}.`;
+}
+
+function copyDir(src, dst) {
+  for (const e of readdirSync(src, { withFileTypes: true })) {
+    const a = join(src, e.name), b = join(dst, e.name);
+    if (e.isDirectory()) { mkdirSync(b, { recursive: true }); copyDir(a, b); }
+    else { mkdirSync(dst, { recursive: true }); writeFileSync(b, readFileSync(a)); chmodSync(b, statSync(a).mode & 0o777); }
+  }
+}
+
+function printMeta(m) {
+  for (const w of m.warnings) console.log(`WARN: ${w}`);
+  for (const g of m.gaps) console.log(`GAP: ${g}`);
+  for (const e of m.errors) console.error(`ERROR: ${e}`);
 }
 
 export function applyPlan(root, args = []) {
@@ -1590,43 +2087,61 @@ export function applyPlan(root, args = []) {
   }
   const destPlan = join(root, PLAN);
   const destDoc = join(root, PLAN_DOC);
+  const draftDir = join(root, DRAFT_DIR);
   const draftPlan = join(root, DRAFT_PLAN);
   const draftDoc = join(root, DRAFT_DOC);
-  const fromDraft = !srcPath && existsSync(draftPlan);
-  const effectivePlan = srcPath ? resolve(root, srcPath) : (fromDraft ? draftPlan : destPlan);
-  if (!existsSync(effectivePlan)) {
-    throw new Error(`no plan found at ${DRAFT_PLAN} or ${PLAN}`);
+  const hasDraft = existsSync(draftDir) && readdirSync(draftDir).length > 0;
+  const fromDraft = !srcPath && hasDraft;
+  const effectivePlan = srcPath ? resolve(root, srcPath) : (fromDraft && existsSync(draftPlan) ? draftPlan : destPlan);
+  const meta = validateMeta(root, fromDraft ? draftDir : join(root, '.glite'));
+  if (!existsSync(effectivePlan) && !(meta.present && !srcPath)) {
+    throw new Error(`no plan found at ${DRAFT_PLAN} or ${PLAN} (and no guardrails or ADRs to apply)`);
   }
-  let effectiveDoc = docPath ? resolve(root, docPath) : null;
-  if (!effectiveDoc) {
-    if (srcPath) {
-      const sibling = /\.json$/i.test(effectivePlan) ? effectivePlan.replace(/\.json$/i, '.md') : null;
-      if (sibling && existsSync(sibling)) effectiveDoc = sibling;
-    } else if (fromDraft) {
-      if (existsSync(draftDoc)) effectiveDoc = draftDoc;
-      else if (existsSync(destDoc)) effectiveDoc = destDoc;
-    } else if (existsSync(destDoc)) {
-      effectiveDoc = destDoc;
+  let parsed = null, docText = null, rawText = null, effectiveDoc = null;
+  const res = { ok: true, errors: [], warnings: [] };
+  if (existsSync(effectivePlan)) {
+    effectiveDoc = docPath ? resolve(root, docPath) : null;
+    if (!effectiveDoc) {
+      if (srcPath) {
+        const sibling = /\.json$/i.test(effectivePlan) ? effectivePlan.replace(/\.json$/i, '.md') : null;
+        if (sibling && existsSync(sibling)) effectiveDoc = sibling;
+      } else if (fromDraft && effectivePlan === draftPlan) {
+        if (existsSync(draftDoc)) effectiveDoc = draftDoc;
+        else if (existsSync(destDoc)) effectiveDoc = destDoc;
+      } else if (existsSync(destDoc)) {
+        effectiveDoc = destDoc;
+      }
+    }
+    rawText = readFileSync(effectivePlan, 'utf8');
+    try { parsed = JSON.parse(rawText); } catch (e) {
+      console.error(`glite: invalid JSON in ${effectivePlan}: ${e.message}`);
+      return 1;
+    }
+    docText = effectiveDoc ? readFileSync(effectiveDoc, 'utf8') : null;
+    Object.assign(res, validatePlan(parsed, { docText, checkDoc: true }));
+    for (const w of res.warnings) console.log(`WARN: ${w}`);
+    for (const e of res.errors) console.error(`ERROR: ${e}`);
+  }
+  printMeta(meta);
+  if (!res.ok || !meta.ok) {
+    console.error(`NOT OK: ${res.errors.length + meta.errors.length} error(s); plan not applied`);
+    return 1;
+  }
+  mkdirSync(join(root, '.glite'), { recursive: true });
+  if (rawText !== null && resolve(effectivePlan) !== resolve(destPlan)) writeFileSync(destPlan, rawText);
+  if (effectiveDoc && resolve(effectiveDoc) !== resolve(destDoc)) writeFileSync(destDoc, docText);
+  if (fromDraft) {
+    // Promote every other drafted file (guardrails.json, adr/, guards/) over .glite/.
+    for (const e of readdirSync(draftDir, { withFileTypes: true })) {
+      if (e.name === 'plan.json' || e.name === 'plan.md') continue;
+      const a = join(draftDir, e.name), b = join(root, '.glite', e.name);
+      if (e.isDirectory()) { mkdirSync(b, { recursive: true }); copyDir(a, b); }
+      else { writeFileSync(b, readFileSync(a)); chmodSync(b, statSync(a).mode & 0o777); }
     }
   }
-  const rawText = readFileSync(effectivePlan, 'utf8');
-  let parsed;
-  try { parsed = JSON.parse(rawText); } catch (e) {
-    console.error(`glite: invalid JSON in ${effectivePlan}: ${e.message}`);
-    return 1;
-  }
-  const docText = effectiveDoc ? readFileSync(effectiveDoc, 'utf8') : null;
-  const res = validatePlan(parsed, { docText, checkDoc: true });
-  for (const w of res.warnings) console.log(`WARN: ${w}`);
-  for (const e of res.errors) console.error(`ERROR: ${e}`);
-  if (!res.ok) {
-    console.error(`NOT OK: ${res.errors.length} error(s); plan not applied`);
-    return 1;
-  }
-  const wasCommitted = Boolean(committedPlan(root));
-  mkdirSync(join(root, '.glite'), { recursive: true });
-  if (resolve(effectivePlan) !== resolve(destPlan)) writeFileSync(destPlan, rawText);
-  if (effectiveDoc && resolve(effectiveDoc) !== resolve(destDoc)) writeFileSync(destDoc, docText);
+  const nPhases = parsed?.phases?.length ?? 0;
+  const what = [nPhases ? `${nPhases} phase${nPhases === 1 ? '' : 's'}` : null, meta.guardrails ? `${meta.guardrails.guardrails.length} guardrail(s)` : null, meta.adrs.length ? `${meta.adrs.length} ADR(s)` : null].filter(Boolean).join(', ');
+  const wasCommitted = Boolean(committedPlan(root) || committedGuardrails(root));
   if (existsSync(join(root, DRAFT_DIR))) rmSync(join(root, DRAFT_DIR), { recursive: true, force: true });
   const stagePaths = ['.glite'];
   if (!wasCommitted) {
@@ -1635,11 +2150,11 @@ export function applyPlan(root, args = []) {
   git(['add', '-A', '--', ...stagePaths], { cwd: root });
   const changedMeta = git(['status', '--porcelain', '--', ...stagePaths], { cwd: root });
   if (!changedMeta) {
-    console.log(`glite: plan is already committed and up to date (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'})`);
+    console.log(`glite: plan is already committed and up to date (${what})`);
     return 0;
   }
   if (noCommit) {
-    console.log(`glite: validated and staged ${stagePaths.join(', ')} (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'}). Commit with:\n  GLITE_ALLOW_META=1 git commit -m ${JSON.stringify(message ?? (wasCommitted ? 'plan: update' : 'plan'))}`);
+    console.log(`glite: validated and staged ${stagePaths.join(', ')} (${what}). Commit with:\n  GLITE_ALLOW_META=1 git commit -m ${JSON.stringify(message ?? (wasCommitted ? 'plan: update' : 'plan'))}`);
     return 0;
   }
   // Check for unrelated already-staged files so we don't sweep them into the plan commit.
@@ -1654,14 +2169,113 @@ export function applyPlan(root, args = []) {
   if (unrelatedStaged.length && !hasHead) {
     throw new Error('other files are already staged on an unborn branch; unstage them or re-run `glite apply-plan --no-commit`');
   }
-  const commitMsgText = message ?? (wasCommitted ? 'plan: update' : 'plan');
+  const commitMsgText = message ?? (parsed ? (wasCommitted ? 'plan: update' : 'plan') : 'guardrails');
   const commitArgs = unrelatedStaged.length
     ? ['commit', '--only', '-m', commitMsgText, '--', ...stagePaths]
     : ['commit', '-m', commitMsgText];
   git(commitArgs, { cwd: root, env: { ...process.env, GLITE_ALLOW_META: '1' } });
   const sha = git(['rev-parse', '--short', 'HEAD'], { cwd: root });
-  console.log(`glite: applied and committed plan (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'}, ${sha})`);
+  console.log(`glite: applied and committed ${parsed ? 'plan' : 'guardrails'} (${what}, ${sha})`);
   return 0;
+}
+
+// ---------- guard CLI ----------
+
+// The guardrails a person is working on: the draft if there is one, else the
+// working copy of .glite/ (which may be ahead of what is committed).
+function workingMeta(root) {
+  const draft = join(root, DRAFT_DIR);
+  if (existsSync(join(draft, 'guardrails.json')) || existsSync(join(draft, 'adr'))) return { meta: validateMeta(root, draft), where: DRAFT_DIR };
+  return { meta: validateMeta(root), where: '.glite' };
+}
+
+// Which clients' hooks are installed here: a guardrail only reaches a client
+// whose hook file calls glite. Git hooks cover commit and push for everyone.
+// Codex runs a project's hooks only after the person approves them in Codex;
+// it records that in $CODEX_HOME/config.toml under [hooks.state."<file>:<event>:..."].
+// Read-only check; null when it can't tell.
+export function codexHooksApproved(root) {
+  const home = process.env.CODEX_HOME || join(process.env.HOME || '', '.codex');
+  let text;
+  try { text = readFileSync(join(home, 'config.toml'), 'utf8'); } catch { return null; }
+  const want = real(join(root, '.codex', 'hooks.json'));
+  for (const m of text.matchAll(/^\[hooks\.state\."(.+?\/\.codex\/hooks\.json):pre_tool_use:/gm)) {
+    if (m[1] === want || real(m[1]) === want) return true;
+  }
+  return false;
+}
+
+export function clientCoverage(root) {
+  const has = (f, needle) => { try { return readFileSync(join(root, f), 'utf8').includes(needle); } catch { return false; } };
+  const on = [], off = [], pending = [];
+  for (const [c, f] of [['agy', '.agents/hooks.json'], ['claude', '.claude/settings.json'], ['codex', '.codex/hooks.json']]) {
+    if (!has(f, `hook ${c}`)) off.push(c);
+    else if (c === 'codex' && codexHooksApproved(root) === false) pending.push(c);
+    else on.push(c);
+  }
+  return { on, off, pending };
+}
+
+function coverageLine(root) {
+  const { on, off, pending } = clientCoverage(root);
+  return `Tool-time guards reach: ${on.length ? on.join(', ') : 'no client'}${off.length ? `. NOT installed for ${off.join(', ')}: those clients run unguarded until commit; run \`glite init --clients all\` to add them` : ''}${pending.length ? `. Codex: installed but NOT approved in Codex yet, so Codex skips them (\`codex exec\` included): open \`codex\` here once and approve glite's hooks` : ''}. Commit and push checks apply to every client.`;
+}
+
+function guardCli(root, sub, rest) {
+  const { meta, where } = workingMeta(root);
+  if (!sub || sub === 'list') {
+    if (!meta.present) { console.log(`no guardrails or ADRs yet. Run \`/glite-guardrails\` in your agent to set them up, or write ${GUARDRAILS} by hand.`); return 0; }
+    const committed = committedGuardrails(root);
+    const lines = [`glite guardrails (${where}${where === '.glite' && !committed ? ', not committed yet' : ''}):`, '', '| Rule | Strength | Level | Runs on | ADR | Detects |', '|---|---|---|---|---|---|'];
+    for (const g of meta.guardrails?.guardrails ?? []) {
+      const esc = x => String(x ?? '—').replace(/\|/g, '\\|');
+      lines.push(`| \`${esc(g.id)}\` ${esc(g.rule)} | ${esc(g.strength)} | ${esc(g.level)} | ${RUN_LEVELS.has(g.level) ? esc((g.on ?? []).join(', ')) : '—'} | ${esc(g.adr)} | ${esc(g.detects)} |`);
+    }
+    if (meta.adrs.length) {
+      lines.push('', 'ADRs:');
+      for (const a of meta.adrs) lines.push(`- ${a.id} ${a.meta.title} [${a.meta.status}] scope: ${a.meta.scope || '—'} (${a.rules.filter(r => r.level === 'must').length} must, ${a.rules.filter(r => r.level === 'should').length} should)`);
+    }
+    lines.push('', coverageLine(root));
+    console.log(lines.join('\n'));
+    printMeta(meta);
+    return meta.ok ? 0 : 1;
+  }
+  if (sub === 'test') {
+    // Either an event file (or - for stdin), or plain flags that build one.
+    const [id, ...more] = rest;
+    let evFile = null;
+    const flagEv = { paths: [] };
+    for (let i = 0; i < more.length; i++) {
+      const a = more[i], v = more[i + 1];
+      if (a === '--path' && v !== undefined) { flagEv.paths.push(v); i++; }
+      else if (a === '--content' && v !== undefined) { flagEv.input = { ...(flagEv.input ?? {}), content: v }; i++; }
+      else if (a === '--command' && v !== undefined) { flagEv.command = v; flagEv.tool = 'shell'; i++; }
+      else if (a === '--event' && v !== undefined) { flagEv.event = v; i++; }
+      else if (a === '--tool' && v !== undefined) { flagEv.tool = v; i++; }
+      else if (a === '--') continue; // end of options, nothing to read
+      else if (!evFile) evFile = a;
+    }
+    const g = meta.guardrails?.guardrails.find(x => x.id === id);
+    if (!g) { console.error(`glite: no guardrail "${id}" in ${where}/guardrails.json`); return 2; }
+    if (!RUN_LEVELS.has(g.level)) { console.log(`"${id}" is level "${g.level}": it is defined, not run, so there is nothing to test.`); return 0; }
+    let ev = { ...flagEv };
+    if (!flagEv.paths.length) delete ev.paths;
+    if (evFile) {
+      const text = evFile === '-' ? readStdin() : readFileSync(evFile, 'utf8');
+      const fromFile = parseJsonOrNull(text);
+      if (!fromFile) { console.error('glite: the event is not valid JSON'); return 2; }
+      ev = { ...fromFile, ...ev };
+    }
+    ev = { glite: 1, event: (g.on ?? ['tool'])[0], client: 'test', tool: 'write', toolName: null, paths: [], command: null, input: null, phase: phases(root)?.current?.id ?? null, ...ev };
+    ev.paths = (ev.paths ?? []).map(p => relPath(root, p, root)).filter(p => p !== null);
+    if (!guardMatches(g, ev)) { console.log(`skip: "${id}" does not match this event (on: ${(g.on ?? []).join(', ')}; match: ${JSON.stringify(g.match ?? {})}), so it would not run.`); return 0; }
+    const r = runGuard(root, g, ev);
+    if (r.warn) console.log(`WARN: ${r.warn}`);
+    console.log(r.ok ? `allow: "${id}" allowed this event` : `deny: ${r.reason}`);
+    return r.ok ? 0 : 1;
+  }
+  console.error('usage: glite guard [list] | glite guard test <id> [event.json|-] [--path file]... [--content text] [--command cmd] [--event tool|commit|push] [--tool write|shell]');
+  return 2;
 }
 
 // ---------- main ----------
@@ -1717,6 +2331,18 @@ export function main(argv) {
       if (!target) target = args[i];
     }
     const resolvedTarget = target === '-' ? null : target ? target : join(repoRoot(), PLAN);
+    // Guardrails and ADRs that sit beside the plan (in .glite/ or .glite/draft/) are checked too.
+    let meta = null;
+    if (resolvedTarget) {
+      const r = (() => { try { return repoRoot(dirname(resolve(resolvedTarget))); } catch { return null; } })();
+      const dir = dirname(resolve(resolvedTarget));
+      if (r && (resolve(dir) === resolve(r, '.glite') || resolve(dir) === resolve(r, DRAFT_DIR))) meta = validateMeta(r, dir);
+      if (!existsSync(resolvedTarget) && meta?.present) {
+        printMeta(meta);
+        console.log(meta.ok ? `ok: valid guardrails and ADRs (no plan; ${meta.guardrails?.guardrails.length ?? 0} guardrail(s), ${meta.adrs.length} ADR(s), ${meta.gaps.length} gap(s))` : `NOT OK: ${meta.errors.length} error(s)`);
+        return meta.ok ? 0 : 1;
+      }
+    }
     const text = target === '-' ? readStdin() : readFileSync(resolvedTarget, 'utf8');
     let parsed;
     try { parsed = JSON.parse(text); } catch (e) { console.error(`glite: invalid JSON: ${e.message}`); return 1; }
@@ -1726,8 +2352,11 @@ export function main(argv) {
     const res = validatePlan(parsed, { docText, checkDoc: Boolean(resolvedTarget || docPath) });
     for (const w of res.warnings) console.log(`WARN: ${w}`);
     for (const e of res.errors) console.error(`ERROR: ${e}`);
-    console.log(res.ok ? `ok: valid plan (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'}${effectiveDoc ? `, paired with ${effectiveDoc}` : ''})` : `NOT OK: ${res.errors.length} error(s)`);
-    return res.ok ? 0 : 1;
+    if (meta?.present) printMeta(meta);
+    const ok = res.ok && (!meta || meta.ok);
+    const metaNote = meta?.present ? `; ${meta.guardrails?.guardrails.length ?? 0} guardrail(s), ${meta.adrs.length} ADR(s), ${meta.gaps.length} gap(s)` : '';
+    console.log(ok ? `ok: valid plan (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'}${effectiveDoc ? `, paired with ${effectiveDoc}` : ''}${metaNote})` : `NOT OK: ${res.errors.length + (meta?.errors.length ?? 0)} error(s)`);
+    return ok ? 0 : 1;
   }
   const root = repoRoot();
   if (cmd === 'hook') {
@@ -1753,7 +2382,11 @@ export function main(argv) {
     return 0;
   }
   if (cmd === 'apply-plan') return applyPlan(root, flags);
-  if (cmd === 'status' || !cmd) { console.log(routine(root) ?? 'no .glite/plan.json here'); return 0; }
+  if (cmd === 'status' || !cmd) {
+    console.log(routine(root) ?? 'no .glite/plan.json here');
+    if (committedGuardrails(root)) console.log(`\n${coverageLine(root)}`);
+    return 0;
+  }
   if (cmd === 'report') { console.log(report(root)); return 0; }
   if (cmd === 'digest') {
     let since = null, phase = null, last = false;
@@ -1765,12 +2398,13 @@ export function main(argv) {
     console.log(digest(root, { since, phase, last }));
     return 0;
   }
+  if (cmd === 'guard') return guardCli(root, sub, rest);
   if (cmd === 'prove') {
     const v = judge(root, baseTree(root), workTree(root));
     console.log([...(v.steps ?? []), `${v.ok ? 'ok' : 'NOT OK'}: ${v.reason}`].join('\n'));
     return v.ok ? 0 : 1;
   }
-  console.error('usage: glite init [--clients agy,claude,codex|all] [--allow-nested] [--force] | uninstall [--purge] | apply-plan [file] [--doc file] [-m msg] [--no-commit] | status | report | digest [--last|--since rev|--phase id] | validate [file|-] [--doc file] | prove | hook <agy|claude|codex|pre-commit|commit-msg|post-commit|pre-push>');
+  console.error('usage: glite init [--clients agy,claude,codex|all] [--allow-nested] [--force] | uninstall [--purge] | apply-plan [file] [--doc file] [-m msg] [--no-commit] | status | report | digest [--last|--since rev|--phase id] | validate [file|-] [--doc file] | guard [list | test <id> [event.json|-] [--path f] [--content t] [--command c] [--event e]] | prove | hook <agy|claude|codex|pre-commit|commit-msg|post-commit|pre-push>');
   return 2;
 }
 

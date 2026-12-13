@@ -22,3 +22,8 @@ concepts:
     not: more information
   - term: materiality
     means: big enough to change a conclusion, phase boundary, or verification check
+  - term: guardrail
+    means: a standing rule plus the level that holds it (prompt, skill, check, hook, sandbox)
+    not: a request in a prompt that nothing verifies
+  - term: decision (ADR)
+    means: a choice later work must follow, with its context, rules and the files it governs

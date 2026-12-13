@@ -47,3 +47,20 @@ write_policy:   # when to persist
   free:     read-only inspection, local validation, unverified notes in scratch scope
   confirm:  plans, definitions, protected metadata, global skills -> user confirms
   never:    secrets; one situational choice promoted to a global rule
+
+decision:    # an ADR; .glite/adr/NNNN-slug.md, same fields as gmod's docs/adr
+  fields:    [id, title, status, scope, supersedes, date]
+  status:    [proposed, accepted, superseded, deprecated]
+  sections:  [Context, Decision, Rules]   # rules: "- must: ..." / "- should: ..."
+
+guardrail:   # an entry in .glite/guardrails.json; holds a decision's rule
+  rule:      what must or should hold
+  strength:  [must, should]
+  level:     [prompt, skill, check, hook, sandbox]   # weakest -> strongest
+  lives_in:  where a prompt/skill/sandbox rule is held
+  detects:   how a break would show up, or none
+  run:       check/hook only; the command glite runs, kept in .glite/guards/
+  rules:
+    - pick the strongest level that is cheap; don't ask a model not to do what a hook can block
+    - a must rule held only by a prompt or skill is a gap; record it, don't hide it
+    - defining a rule does not force wiring it; the recorded level is what is honest
