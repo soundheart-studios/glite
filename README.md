@@ -1,6 +1,6 @@
 # glite
 
-**Local, CI-free phase enforcement and red-green test proofs for Gemini in Antigravity CLI (`agy`).**
+**Local, CI-free phase enforcement and red-green test proofs for Antigravity (`agy`), Claude Code (`claude`), and OpenAI Codex (`codex`).**
 
 One file ([glite.mjs](./glite.mjs)), zero dependencies, Node 20+.
 
@@ -10,11 +10,11 @@ One file ([glite.mjs](./glite.mjs)), zero dependencies, Node 20+.
 
 Markdown checklists are polite suggestions — on multi-step work, coding agents routinely skip ahead, write hollow tests (`assert.ok(true)`), drift past non-goals after compaction, or stop halfway through.
 
-`glite` turns a plan into **locally enforced rails** for Gemini (`agy`) using two layers: git hooks and Antigravity lifecycle hooks.
+`glite` turns a plan into **locally enforced rails** for `agy`, Claude Code, and Codex CLI using two layers: git hooks and native client lifecycle hooks.
 
 - **Real red-before-green proofs:** A commit is accepted only if the phase's `check` **passes** with the change, and **fails** in a throwaway `git worktree` when the phase's code files are reverted while keeping the new tests. Hollow tests and tests-without-code are refused automatically.
 - **Strict phase order & regression guards:** Later-phase files cannot be edited or committed before the current phase is proven. Finished phases stay green (and editing a done phase's tests re-verifies they still fail without its code). State lives strictly in `Glite-Proof: <phase>` git commit trailers — no mutable state file to tamper with.
-- **Compaction-proof human checkpoints:** Mark key phases `"checkpoint": true` in `.glite/plan.json`. When a checkpoint lands, `glite` automatically pushes the git delta since the previous checkpoint, the matching review rows and non-goals from `.glite/plan.md`, and a 4-part **Checkpoint Brief** prompt — then pauses Gemini so you can playtest or review before saying `"go on"`.
+- **Compaction-proof human checkpoints & fresh-eyes visibility:** Mark key phases `"checkpoint": true` in `.glite/plan.json`. When a checkpoint lands, `glite` automatically pushes the git delta, a deterministic **surface-area digest** (exposed exports/routes, test names, dependency/config touches, and retroactive edits to done phases), and the matching `.glite/plan.md` rows & non-goals — then has a fresh read-only `research` subagent audit the diff before pausing with a 4-part **Checkpoint Brief** and exact `file:line` pointers so you can review in 2 minutes before saying `"go on"`.
 - **Interactive planning built in (`/glite-plan`):** Instead of hand-writing JSON, run `/glite-plan` in `agy`. Gemini inspects the repo first, asks only high-signal questions with recommended defaults, writes paired `.glite/plan.json` (machine rails) + `.glite/plan.md` (human design spec, locked decisions, non-goals, checkpoint guide), and lints both before you commit.
 
 ---
@@ -44,18 +44,19 @@ ln -sf "$PWD/glite.mjs" ~/.local/bin/glite
 
 ---
 
-## Quick Start (with Gemini / `agy`)
+## Quick Start (`agy`, `claude`, or `codex`)
 
 1. **Initialize inside your git repository:**
    ```sh
    cd your-project
    glite init
    ```
-   This installs `.glite/plan.json`, a sandbox-protected hook copy at `.git/glite/glite.mjs`, git hooks (`pre-commit`, `commit-msg`, `post-commit`, `pre-push`), `.agents/hooks.json` (merged with existing hooks), and the `agy` skills (`glite`, `glite-plan`, `glite-status`).
+   This installs `.glite/glite.mjs`, a sandbox-protected hook copy at `.git/glite/glite.mjs`, git hooks (`pre-commit`, `commit-msg`, `post-commit`, `pre-push`), client hooks for **all three CLIs** (`.agents/hooks.json` for `agy`, `.claude/settings.json` for Claude Code, `.codex/hooks.json` for Codex — merged non-destructively), and the skills (`glite`, `glite-plan`, `glite-status`, `glite-review`). Pass `--clients agy` / `--clients claude,codex` to limit which client configs are written.
+   *(If your repo already has custom git hooks or uses `core.hooksPath`, `glite init` automatically chains alongside them without overwriting existing scripts, and `glite uninstall` cleanly unchains them.)*
 
 2. **Create your plan** (either interactively or by hand):
-   - **Interactive:** launch `agy` inside your repo and run `/glite-plan` to design `.glite/plan.json` + `.glite/plan.md` together and validate them with `glite validate`.
-   - **By hand:** edit `.glite/plan.json`:
+   - **Interactive:** launch `agy` inside your repo and run `/glite-plan` to design and write `.glite/plan.json` + `.glite/plan.md` directly and validate them with `glite validate`. *(Until the initial plan is committed, `/glite-plan` can write `.glite/plan.{json,md}` directly while `glite` keeps `.git/`, `.agents/`, and `git commit` locked.)*
+   - **By hand:** create `.glite/plan.json`:
      ```json
      {
        "phases": [
@@ -73,11 +74,11 @@ ln -sf "$PWD/glite.mjs" ~/.local/bin/glite
      }
      ```
 
-3. **Commit the plan yourself** (humans own the plan):
+3. **Approve and commit the plan yourself** (humans own the plan):
    ```sh
-   git add -A && git commit -m "plan"
+   glite apply-plan
    ```
-   *(If you intentionally edit `.glite/` or `.agents/` later, prefix the commit with `GLITE_ALLOW_META=1 git commit ...`.)*
+   This validates `.glite/plan.json` (+ `.glite/plan.md`) and commits them so governance snaps active. *(To update an already-committed plan later, run `/glite-plan` — it drafts into `.glite/draft/` — then review and run `glite apply-plan` again. Or edit by hand and commit with `GLITE_ALLOW_META=1 git commit ...`.)*
 
 4. **Launch `agy` in the repository root:**
    ```sh
@@ -91,13 +92,17 @@ ln -sf "$PWD/glite.mjs" ~/.local/bin/glite
 
 | Command | Where | What it does |
 |---|---|---|
-| `glite init [--force]` | Terminal | Sets up `.glite/`, `.git/glite/`, git hooks, `.agents/hooks.json`, and skills |
+| `glite init [--clients agy,claude,codex\|all] [--allow-nested] [--force]` | Terminal | Sets up `.glite/`, `.git/glite/`, git hooks (automatically chaining into existing/`core.hooksPath` hooks), client hooks (`.agents/`, `.claude/`, `.codex/`), and skills |
+| `glite apply-plan [file] [-m msg] [--no-commit]` | Terminal | Validates and commits an initial plan (`.glite/plan.*`) or promotes a Day-2 draft (`.glite/draft/plan.*`) with `GLITE_ALLOW_META=1` |
+| `glite uninstall [--purge]` | Terminal | Removes or unchains `glite` hooks, `.git/glite/`, `.agents` entries, and runner (keeps `plan.*` unless `--purge`) |
 | `glite status` | Terminal | Prints phase list, current phase, and agent routine |
 | `glite report` | Terminal or `!glite report` in `agy` | Instant read-only phase table, proof SHAs, and working-tree status |
+| `glite digest [--last\|--since rev\|--phase id]` | Terminal or `!glite digest` in `agy` | Read-only surface-area digest from git: exposed exports/routes, test names, deps/config, and retroactive edits to done phases |
 | `glite validate [file\|-] [--doc file]` | Terminal | Lints `plan.json` and cross-checks companion `plan.md` (phase IDs, non-goals, checkpoint review guidance) |
 | `glite prove` | Terminal | Runs the commit-gate proof against the current working tree without committing |
 | `/glite-plan` | `agy` | Epistemic planning interview → paired `.glite/plan.json` + `.glite/plan.md` |
 | `/glite-status` | `agy` | Runs `glite report` and syncs `update_steps` |
+| `/glite-review` | `agy` | Combines `glite digest` with a fresh-eyes `research` subagent audit into a 2-minute Comprehension Brief (`file:line` pointers + shortcuts) |
 | `/make-skill` | `agy` (in this repo) | Intentional `SKILL.md` bundle creator grounded in `ontology/` |
 
 ---
@@ -124,7 +129,7 @@ This repository includes a lightweight planning ontology in [ontology/model.yaml
 ## Running Tests & Self-Validation
 
 ```sh
-npm test   # runs 24 unit tests covering proofs, hooks, checkpoints, plan validation, and bypass probes
+npm test   # runs 33 unit tests covering proofs, hooks, checkpoints, digest/review, agy/claude/codex adapters, bootstrap/apply-plan, chaining, and bypass probes
 ```
 
 See [PLAN.md](./PLAN.md) for the architecture notes, Antigravity hook contract findings, and live self-validation procedure.

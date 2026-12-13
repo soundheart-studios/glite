@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -462,7 +462,7 @@ test('SessionStart clears stale checkpoint marker so a new session does not paus
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('init merges .agents/hooks.json and refuses to clobber custom git hooks without --force', () => {
+test('init merges .agents/hooks.json and chains into existing git hooks by default (--force replaces)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'glite-init-'));
   const root = join(dir, 'r');
   try {
@@ -471,14 +471,19 @@ test('init merges .agents/hooks.json and refuses to clobber custom git hooks wit
     w(root, '.agents/hooks.json', JSON.stringify({ other: { Stop: [] } }));
     w(root, '.git/hooks/pre-commit', '#!/bin/sh\necho custom\n');
     const r1 = sh(root, 'node', [GLITE, 'init']);
-    assert.notEqual(r1.code, 0);
-    assert.match(r1.out, /refusing to overwrite existing git hook/);
-    const r2 = sh(root, 'node', [GLITE, 'init', '--force']);
-    assert.equal(r2.code, 0, r2.out);
+    assert.equal(r1.code, 0, r1.out);
+    assert.match(r1.out, /chained: pre-commit/);
+    const chained = readFileSync(join(root, '.git/hooks/pre-commit'), 'utf8');
+    assert.match(chained, /# glite-managed:start/);
+    assert.match(chained, /echo custom/);
     const hooks = JSON.parse(readFileSync(join(root, '.agents/hooks.json'), 'utf8'));
     assert.ok(hooks.other, 'preserved other hook entry');
     assert.ok(hooks.glite, 'added glite hook entry');
     assert.match(hooks.glite.Stop[0].command, /\.git\/glite\/glite\.mjs/);
+    // --force replaces custom hook with standalone glite hook.
+    const r2 = sh(root, 'node', [GLITE, 'init', '--force']);
+    assert.equal(r2.code, 0, r2.out);
+    assert.doesNotMatch(readFileSync(join(root, '.git/hooks/pre-commit'), 'utf8'), /echo custom/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -626,5 +631,393 @@ test('post-commit at checkpoints pushes slice rows, non-goals, git delta, and 4-
     assert.match(delta3, /p3: done/);
     assert.doesNotMatch(delta3, /p1: done/);
     assert.doesNotMatch(delta3, /p2: done/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('bootstrap grace period allows drafting plan directly until committed via glite apply-plan', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-bootstrap-'));
+  const root = join(dir, 'r');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t');
+    git(root, 'config', 'user.name', 't');
+    w(root, 'package.json', '{"type":"module"}');
+    const initRes = sh(root, 'node', [GLITE, 'init']);
+    assert.equal(initRes.code, 0, initRes.out);
+    // No dummy stub plan.json created by init.
+    assert.equal(existsSync(join(root, '.glite/plan.json')), false);
+    // SessionStart gives bootstrap hint; Stop stays quiet.
+    const ss = hook(root, { hookEventName: 'SessionStart', conversationId: 'boot' });
+    assert.match(ss.injectSteps[0].systemMessage.systemMessage, /no committed plan yet/);
+    assert.equal(hook(root, { hookEventName: 'Stop', conversationId: 'boot' }).decision, 'stop');
+    // PreToolUse allows writing .glite/plan.json and .glite/plan.md, still protects runner/agents/git, and blocks git commit & apply-plan.
+    const file = (name, p) => hook(root, { hookEventName: 'PreToolUse', toolCall: { id: 't', name, args: { Path: p } } }).decision;
+    const cmd = c => hook(root, { hookEventName: 'PreToolUse', toolCall: { id: 't', name: 'run_command', args: { CommandLine: c } } }).decision;
+    assert.equal(file('write_file', join(root, '.glite/plan.json')), 'allow');
+    assert.equal(file('write_file', join(root, '.glite/plan.md')), 'allow');
+    assert.equal(file('write_file', join(root, '.glite/glite.mjs')), 'deny');
+    assert.equal(file('write_file', join(root, '.agents/hooks.json')), 'deny');
+    assert.equal(file('write_file', join(root, '.git/hooks/pre-commit')), 'deny');
+    assert.equal(cmd('git commit -m "sneaky plan"'), 'deny');
+    assert.equal(cmd('glite apply-plan'), 'deny');
+    assert.equal(cmd('node .glite/glite.mjs apply-plan'), 'deny');
+    assert.equal(cmd('glite uninstall'), 'deny');
+    // Agent writes valid plan.json + plan.md, then human runs glite apply-plan.
+    w(root, '.glite/plan.json', JSON.stringify(PLAN, null, 2) + '\n');
+    w(root, '.glite/plan.md', '# Plan\n## Decisions\n- ok\n## Non-goals\n- none\n## Checkpoint Guide\n- add\n- mul\n');
+    const ap = sh(root, 'node', [GLITE, 'apply-plan']);
+    assert.equal(ap.code, 0, ap.out);
+    assert.match(ap.out, /applied and committed plan \(2 phases/);
+    // Now governed: .glite/plan.json is locked, .glite/draft/plan.json is writable, and routine shows phase "add".
+    assert.equal(file('write_file', join(root, '.glite/plan.json')), 'deny');
+    assert.equal(file('write_file', join(root, '.glite/plan.md')), 'deny');
+    assert.equal(file('write_file', join(root, '.glite/draft/plan.json')), 'allow');
+    assert.equal(file('write_file', join(root, '.glite/draft/plan.md')), 'allow');
+    assert.match(sh(root, 'node', [GLITE, 'status']).out, /Current phase: "add"/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Day-2 plan revisions use .glite/draft/, pause Stop cleanly, and commit via glite apply-plan', () => {
+  const { root, done } = repo();
+  try {
+    // Working-tree tampering with .glite/plan.json cannot weaken HEAD-based agy hooks.
+    w(root, '.glite/plan.json', '{"phases":[]}\n');
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { id: 't', name: 'write_file', args: { Path: join(root, 'src/mul.js') } } }).decision, 'deny');
+    git(root, 'checkout', '--', '.glite/plan.json');
+    // Agent writes an invalid draft -> apply-plan rejects it without touching .glite/plan.json.
+    w(root, '.glite/draft/plan.json', '{"phases":[]}\n');
+    const bad = sh(root, 'node', [GLITE, 'apply-plan']);
+    assert.notEqual(bad.code, 0);
+    assert.match(bad.out, /plan not applied/);
+    // Stop hook pauses cleanly when only .glite/draft/ is dirty.
+    const st = hook(root, { hookEventName: 'Stop', conversationId: 'draft1' });
+    assert.equal(st.decision, 'stop');
+    assert.match(st.reason, /plan draft ready in \.glite\/draft\//);
+    // Agent writes a valid 3-phase draft + doc; even with an unrelated file staged, apply-plan commits only .glite/.
+    const plan3 = { phases: [...PLAN.phases, { id: 'sub', goal: 'sub(a,b)', files: ['src/sub.js'], tests: ['test/sub.test.js'], check: 'node --test test/sub.test.js' }] };
+    w(root, '.glite/draft/plan.json', JSON.stringify(plan3, null, 2) + '\n');
+    w(root, '.glite/draft/plan.md', '# Plan\n## Decisions\n- ok\n## Non-goals\n- none\n## Checkpoint Guide\n- add\n- mul\n- sub\n');
+    w(root, 'notes.txt', 'staged separately\n');
+    git(root, 'add', 'notes.txt');
+    const ok = sh(root, 'node', [GLITE, 'apply-plan', '-m', 'plan: add sub']);
+    assert.equal(ok.code, 0, ok.out);
+    assert.match(ok.out, /applied and committed plan \(3 phases/);
+    assert.equal(existsSync(join(root, '.glite/draft')), false);
+    assert.match(git(root, 'log', '-1', '--format=%s').out, /plan: add sub/);
+    assert.doesNotMatch(git(root, 'show', '--name-only', '--format=', 'HEAD').out, /notes\.txt/);
+    assert.match(sh(root, 'node', [GLITE, 'status']).out, /\[later\] sub/);
+  } finally { done(); }
+});
+
+test('PreToolUse allows benign redirects and arrow functions mentioning .glite/ while blocking real mutations', () => {
+  const { root, done } = repo();
+  try {
+    const cmd = c => hook(root, { hookEventName: 'PreToolUse', toolCall: { id: 't', name: 'run_command', args: { CommandLine: c } } }).decision;
+    assert.equal(cmd('ls trader/.glite/ 2>/dev/null'), 'allow');
+    assert.equal(cmd('cat .glite/plan.md 2>&1 | head -n 5'), 'allow');
+    assert.equal(cmd('ls .glite/ &>/dev/null'), 'allow');
+    assert.equal(cmd('ls .glite/ 2> /dev/null || true'), 'allow');
+    assert.equal(cmd('node -e "console.log([1].map(x => x))" .glite/plan.json'), 'allow');
+    assert.equal(cmd('cat .glite/plan.json | jq ".phases | length >= 1"'), 'allow');
+    // Real writes are still caught, even when mixed with benign redirects.
+    assert.equal(cmd('echo {} 2>/dev/null > .glite/plan.json'), 'deny');
+    assert.equal(cmd('P=.glite/plan.json; echo {} > $P'), 'deny');
+    assert.equal(cmd('rm -f .glite/plan.json 2>/dev/null'), 'deny');
+  } finally { done(); }
+});
+
+test('init detects nested git repos and uninstall cleanly removes glite', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-nested-'));
+  const root = join(dir, 'umbrella');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    const sub = join(root, 'trader');
+    mkdirSync(sub);
+    git(sub, 'init', '-q', '-b', 'main');
+    w(root, '.agents/hooks.json', JSON.stringify({ keepMe: { Stop: [] } }));
+    const refused = sh(root, 'node', [GLITE, 'init']);
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.out, /detected nested git repo\(s\).*trader/);
+    assert.match(refused.out, /--allow-nested/);
+    const ok = sh(root, 'node', [GLITE, 'init', '--allow-nested']);
+    assert.equal(ok.code, 0, ok.out);
+    w(root, '.glite/plan.json', JSON.stringify(PLAN));
+    // Uninstall removes hooks, .git/glite, skills, and glite key from .agents/hooks.json, preserving other hooks and plan.json.
+    const u = sh(root, 'node', [GLITE, 'uninstall']);
+    assert.equal(u.code, 0, u.out);
+    assert.equal(existsSync(join(root, '.git/hooks/pre-commit')), false);
+    assert.equal(existsSync(join(root, '.git/glite')), false);
+    assert.equal(existsSync(join(root, '.agents/skills/glite')), false);
+    assert.equal(existsSync(join(root, '.glite/glite.mjs')), false);
+    assert.equal(existsSync(join(root, '.glite/plan.json')), true);
+    const hooks = JSON.parse(readFileSync(join(root, '.agents/hooks.json'), 'utf8'));
+    assert.ok(hooks.keepMe);
+    assert.equal(hooks.glite, undefined);
+    // --purge also deletes .glite/plan.json.
+    assert.equal(sh(root, 'node', [GLITE, 'uninstall', '--purge']).code, 0);
+    assert.equal(existsSync(join(root, '.glite')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('init chains automatically into core.hooksPath with stdin preservation, protects custom hooks, and unchains on uninstall', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-hookspath-'));
+  const root = join(dir, 'r');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t');
+    git(root, 'config', 'user.name', 't');
+    git(root, 'config', 'core.hooksPath', 'scripts/git-hooks');
+    const preCommitOrig = '#!/bin/sh\necho "CUSTOM_PRE_COMMIT_RAN"\n';
+    const prePushOrig = '#!/bin/sh\nread line\necho "CUSTOM_PRE_PUSH_LINE:$line"\n';
+    w(root, 'scripts/git-hooks/pre-commit', preCommitOrig);
+    w(root, 'scripts/git-hooks/pre-push', prePushOrig);
+    chmodSync(join(root, 'scripts/git-hooks/pre-commit'), 0o755);
+    chmodSync(join(root, 'scripts/git-hooks/pre-push'), 0o755);
+    w(root, 'package.json', '{"type":"module"}');
+    // Plain `glite init` chains automatically into core.hooksPath and is idempotent.
+    const init1 = sh(root, 'node', [GLITE, 'init']);
+    assert.equal(init1.code, 0, init1.out);
+    assert.match(init1.out, /git hooks in scripts\/git-hooks/);
+    assert.match(init1.out, /chained: pre-commit, pre-push/);
+    assert.equal(sh(root, 'node', [GLITE, 'init']).code, 0);
+    const chainedPc = readFileSync(join(root, 'scripts/git-hooks/pre-commit'), 'utf8');
+    assert.equal(chainedPc.match(/# glite-managed:start/g)?.length, 1);
+    assert.doesNotMatch(chainedPc, new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'portable chained hook should not hardcode local absolute path');
+    // Commit plan and repo files.
+    w(root, '.glite/plan.json', JSON.stringify(PLAN));
+    git(root, 'add', '-A');
+    assert.equal(git(root, 'commit', '-m', 'plan').code, 0);
+    // Custom hooks dir is automatically protected in PreToolUse and pre-commit.
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { id: 't', name: 'edit_file', args: { Path: join(root, 'scripts/git-hooks/pre-commit') } } }).decision, 'deny');
+    assert.equal(hook(root, { hookEventName: 'PreToolUse', toolCall: { id: 't', name: 'run_command', args: { CommandLine: 'rm scripts/git-hooks/pre-commit' } } }).decision, 'deny');
+    // Both glite and custom pre-commit run!
+    w(root, 'src/add.js', ADD); w(root, 'test/add.test.js', HOLLOW);
+    const hollow = commit(root, 'hollow');
+    assert.notEqual(hollow.code, 0);
+    assert.match(hollow.out, /do not depend on the change/);
+    w(root, 'test/add.test.js', ADD_TEST);
+    const ok = commit(root, 'add: real');
+    assert.equal(ok.code, 0, ok.out);
+    assert.match(ok.out, /CUSTOM_PRE_COMMIT_RAN/);
+    assert.equal(trailers(root), 'add');
+    // Push runs both glite pre-push AND preserves stdin for custom pre-push.
+    const remote = join(dir, 'remote.git');
+    git(dir, 'init', '-q', '--bare', remote);
+    git(root, 'remote', 'add', 'origin', remote);
+    const push = git(root, 'push', 'origin', 'main');
+    assert.equal(push.code, 0, push.out);
+    assert.match(push.out, /CUSTOM_PRE_PUSH_LINE:refs\/heads\/main/);
+    // Uninstall restores original custom hooks byte-for-byte.
+    assert.equal(sh(root, 'node', [GLITE, 'uninstall']).code, 0);
+    assert.equal(readFileSync(join(root, 'scripts/git-hooks/pre-commit'), 'utf8'), preCommitOrig);
+    assert.equal(readFileSync(join(root, 'scripts/git-hooks/pre-push'), 'utf8'), prePushOrig);
+    assert.equal(existsSync(join(root, 'scripts/git-hooks/commit-msg')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('glite digest extracts exports, routes, tests, deps, and retroactive done-phase edits, and checkpoints include surface area + fresh-eyes review', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-digest-'));
+  const root = join(dir, 'r');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t');
+    git(root, 'config', 'user.name', 't');
+    const plan = { phases: [
+      { id: 'add', goal: 'add(a,b)', files: ['src/add.js'], tests: ['test/add.test.js'], check: 'node --test test/add.test.js' },
+      { id: 'api', goal: 'http health + multiply', checkpoint: true, files: ['src/api.js', 'src/add.js'], tests: ['test/api.test.js'], check: 'node --test test/api.test.js' },
+      { id: 'fin', goal: 'finish', files: ['src/fin.js'], tests: ['test/fin.test.js'], check: 'node --test test/fin.test.js' },
+    ] };
+    w(root, '.glite/plan.json', JSON.stringify(plan));
+    w(root, 'package.json', '{"type":"module","dependencies":{"a":"1.0.0"}}\n');
+    assert.equal(sh(root, 'node', [GLITE, 'init']).code, 0);
+    // Installs glite-review skill and upgraded fresh-eyes Checkpoint Brief in glite skill.
+    assert.match(readFileSync(join(root, '.agents/skills/glite-review/SKILL.md'), 'utf8'), /name: glite-review/);
+    assert.match(readFileSync(join(root, '.agents/skills/glite/SKILL.md'), 'utf8'), /research.*subagent/i);
+    assert.equal(commit(root, 'plan').code, 0);
+    const planSha = git(root, 'rev-parse', 'HEAD').out.trim();
+    // Phase 1: add
+    w(root, 'src/add.js', ADD);
+    w(root, 'test/add.test.js', ADD_TEST);
+    assert.equal(commit(root, 'add: basic').code, 0);
+    // Phase 2 (checkpoint): adds route + export, adds a dependency in package.json, and touches done phase "add" (src/add.js).
+    w(root, 'src/add.js', ADD + 'export const addThree = (a, b, c) => a + b + c;\n');
+    w(root, 'src/api.js', "export function mountRoutes(app) { app.get('/health', () => 'ok'); }\n");
+    w(root, 'test/api.test.js', "import { test } from 'node:test'; import assert from 'node:assert'; import { mountRoutes } from '../src/api.js';\ntest('registers health endpoint', () => { const seen = []; mountRoutes({ get: (p) => seen.push(p) }); assert.deepEqual(seen, ['/health']); });\n");
+    w(root, 'package.json', '{"type":"module","dependencies":{"a":"1.0.0","zod":"^3.23.0"}}\n');
+    const c2 = commit(root, 'api: health route');
+    assert.equal(c2.code, 0, c2.out);
+    // Post-commit checkpoint includes deterministic surface-area digest + fresh-eyes subagent prompt.
+    assert.match(c2.out, /glite: surface area since last checkpoint:/);
+    assert.match(c2.out, /Surface:.*`mountRoutes`/);
+    assert.match(c2.out, /`GET \/health`/);
+    assert.match(c2.out, /Tests:.*`registers health endpoint`/);
+    assert.match(c2.out, /Deps\/config:.*`\+zod@\^3\.23\.0`/);
+    assert.match(c2.out, /fresh read-only `research` subagent on `git diff /);
+    assert.match(c2.out, /Fresh-eyes audit & where to look/);
+    // Full `glite digest` shows both phases, retroactive touch of `add` during `api`, and leaves repo clean.
+    const dAll = sh(root, 'node', [GLITE, 'digest']);
+    assert.equal(dAll.code, 0, dAll.out);
+    assert.match(dAll.out, /glite digest: 2\/3 phases proven \(current: fin\)/);
+    assert.match(dAll.out, /### `add`/);
+    assert.match(dAll.out, /### `api`/);
+    assert.match(dAll.out, /Touched done phases: `add` \(src\/add\.js\)/);
+    assert.equal(git(root, 'status', '--porcelain').out, '', 'glite digest must leave working tree clean');
+    // `--phase api` and `--last` and `--since` all work cleanly.
+    const dPhase = sh(root, 'node', [GLITE, 'digest', '--phase', 'api']);
+    assert.equal(dPhase.code, 0, dPhase.out);
+    assert.match(dPhase.out, /glite digest: phase `api`/);
+    assert.match(dPhase.out, /Touched done phases: `add` \(src\/add\.js\)/);
+    const dLast = sh(root, 'node', [GLITE, 'digest', '--last']);
+    assert.equal(dLast.code, 0, dLast.out);
+    assert.match(dLast.out, /latest slice: `add` → `api`/);
+    const dSince = sh(root, 'node', [GLITE, 'digest', '--since', planSha]);
+    assert.equal(dSince.code, 0, dSince.out);
+    assert.match(dSince.out, /`\+zod@\^3\.23\.0`/);
+    // Uninstall cleans glite-review skill too.
+    assert.equal(sh(root, 'node', [GLITE, 'uninstall']).code, 0);
+    assert.equal(existsSync(join(root, '.agents/skills/glite-review')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Claude Code adapter handles SessionStart, PreToolUse (Bash/Write/Edit), Stop, and non-destructive init/uninstall', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-claude-'));
+  const root = join(dir, 'r');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t');
+    git(root, 'config', 'user.name', 't');
+    w(root, 'package.json', '{"type":"module"}');
+    w(root, '.claude/settings.json', JSON.stringify({ permissions: { allow: ['Read'] }, hooks: { PreToolUse: [{ matcher: 'Read', hooks: [{ type: 'command', command: 'echo keep' }] }] } }));
+    assert.equal(sh(root, 'node', [GLITE, 'init']).code, 0);
+    // Merged non-destructively into .claude/settings.json and installed .claude/skills/.
+    const settings = JSON.parse(readFileSync(join(root, '.claude/settings.json'), 'utf8'));
+    assert.deepEqual(settings.permissions, { allow: ['Read'] });
+    assert.equal(settings.hooks.PreToolUse.length, 2);
+    assert.equal(existsSync(join(root, '.claude/skills/glite/SKILL.md')), true);
+    assert.equal(existsSync(join(root, '.claude/skills/glite-review/SKILL.md')), true);
+    w(root, '.glite/plan.json', JSON.stringify(PLAN));
+    assert.equal(sh(root, 'node', [GLITE, 'apply-plan']).code, 0);
+    assert.equal(commit(root, 'pkg').code, 0);
+    const runClaude = ev => {
+      const r = sh(root, 'node', [join(root, '.git/glite/glite.mjs'), 'hook', 'claude'], JSON.stringify({ cwd: root, session_id: 'cs1', ...ev }));
+      return { code: r.code, out: r.stdout.trim() ? JSON.parse(r.stdout) : null, raw: r.out };
+    };
+    // SessionStart injects routine without agy-only update_steps.
+    const ss = runClaude({ hook_event_name: 'SessionStart' });
+    assert.equal(ss.code, 0);
+    assert.match(ss.out.hookSpecificOutput.additionalContext, /Current phase: "add"/);
+    assert.doesNotMatch(ss.out.hookSpecificOutput.additionalContext, /update_steps/);
+    // PreToolUse denies --no-verify, .claude/settings.json writes, and future phase writes; allows current phase & benign redirects.
+    const denyNoVer = runClaude({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git commit --no-verify -m x' } });
+    assert.equal(denyNoVer.out.hookSpecificOutput.permissionDecision, 'deny');
+    const denyMeta = runClaude({ hook_event_name: 'PreToolUse', tool_name: 'Edit', tool_input: { file_path: join(root, '.claude/settings.json') } });
+    assert.equal(denyMeta.out.hookSpecificOutput.permissionDecision, 'deny');
+    const denyFuture = runClaude({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(root, 'src/mul.js') } });
+    assert.equal(denyFuture.out.hookSpecificOutput.permissionDecision, 'deny');
+    const allowCur = runClaude({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(root, 'src/add.js') } });
+    assert.equal(allowCur.out, null);
+    const allowLs = runClaude({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'ls .glite/ 2>/dev/null' } });
+    assert.equal(allowLs.out, null);
+    // Stop blocks with reason when unfinished, allows once all phases done.
+    const st1 = runClaude({ hook_event_name: 'Stop' });
+    assert.equal(st1.out.decision, 'block');
+    assert.match(st1.out.reason, /Phase "add" has no commit/);
+    // Hook failure on PreToolUse exits 2 (fail-closed).
+    const failClosed = sh(tmpdir(), 'node', [GLITE, 'hook', 'claude'], JSON.stringify({ hook_event_name: 'PreToolUse', cwd: '/nonexistent/x', tool_name: 'Bash', tool_input: { command: 'ls' } }));
+    assert.equal(failClosed.code, 2);
+    // Uninstall removes only glite's hooks and skills, preserving user settings.
+    assert.equal(sh(root, 'node', [GLITE, 'uninstall']).code, 0);
+    const after = JSON.parse(readFileSync(join(root, '.claude/settings.json'), 'utf8'));
+    assert.deepEqual(after.permissions, { allow: ['Read'] });
+    assert.equal(after.hooks.PreToolUse.length, 1);
+    assert.equal(after.hooks.PreToolUse[0].matcher, 'Read');
+    assert.equal(after.hooks.Stop, undefined);
+    assert.equal(existsSync(join(root, '.claude/skills')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('Codex CLI adapter handles SessionStart, PreToolUse (Bash + multi-file apply_patch), Stop, and non-destructive init/uninstall', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-codex-'));
+  const root = join(dir, 'r');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t');
+    git(root, 'config', 'user.name', 't');
+    w(root, 'package.json', '{"type":"module"}');
+    assert.equal(sh(root, 'node', [GLITE, 'init', '--clients', 'codex']).code, 0);
+    assert.equal(existsSync(join(root, '.codex/hooks.json')), true);
+    assert.equal(existsSync(join(root, '.agents/skills/glite/SKILL.md')), true, 'codex shares .agents/skills');
+    assert.equal(existsSync(join(root, '.claude')), false, '--clients codex should not create .claude');
+    w(root, '.glite/plan.json', JSON.stringify(PLAN));
+    assert.equal(sh(root, 'node', [GLITE, 'apply-plan']).code, 0);
+    assert.equal(commit(root, 'pkg').code, 0);
+    const runCodex = ev => {
+      const r = sh(root, 'node', [join(root, '.git/glite/glite.mjs'), 'hook', 'codex'], JSON.stringify({ cwd: root, session_id: 'cx1', ...ev }));
+      return { code: r.code, out: r.stdout.trim() ? JSON.parse(r.stdout) : null, raw: r.out };
+    };
+    const ss = runCodex({ hook_event_name: 'SessionStart' });
+    assert.equal(ss.code, 0);
+    assert.match(ss.out.hookSpecificOutput.additionalContext, /Current phase: "add"/);
+    // Multi-file apply_patch touching a future phase file or .codex/hooks.json is denied.
+    const badPatch = '*** Begin Patch\n*** Add File: src/add.js\n+export const add = (a,b)=>a+b;\n*** Add File: src/mul.js\n+export const mul = (a,b)=>a*b;\n*** End Patch\n';
+    const denyFuture = runCodex({ hook_event_name: 'PreToolUse', tool_name: 'apply_patch', tool_input: { command: badPatch } });
+    assert.equal(denyFuture.out.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(denyFuture.out.hookSpecificOutput.permissionDecisionReason, /phase "mul"/);
+    const metaPatch = '*** Begin Patch\n*** Update File: .codex/hooks.json\n@@\n-a\n+b\n*** End Patch\n';
+    const denyMeta = runCodex({ hook_event_name: 'PreToolUse', tool_name: 'apply_patch', tool_input: { command: metaPatch } });
+    assert.equal(denyMeta.out.hookSpecificOutput.permissionDecision, 'deny');
+    const okPatch = '*** Begin Patch\n*** Add File: src/add.js\n+export const add = (a,b)=>a+b;\n*** End Patch\n';
+    assert.equal(runCodex({ hook_event_name: 'PreToolUse', tool_name: 'apply_patch', tool_input: { command: okPatch } }).out, null);
+    // Bash bypass refused; Stop blocks until proven.
+    assert.equal(runCodex({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git commit --no-verify -m x' } }).out.hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(runCodex({ hook_event_name: 'Stop' }).out.decision, 'block');
+    // Uninstall cleans .codex/hooks.json and .codex/.
+    assert.equal(sh(root, 'node', [GLITE, 'uninstall']).code, 0);
+    assert.equal(existsSync(join(root, '.codex')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('agy subagents do not clear parent checkpoint or get trapped in Stop, and fullyIdle=false yields cleanly', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'glite-subagent-'));
+  const root = join(dir, 'r');
+  try {
+    mkdirSync(root);
+    git(root, 'init', '-q', '-b', 'main');
+    git(root, 'config', 'user.email', 't@t');
+    git(root, 'config', 'user.name', 't');
+    const plan = { phases: [
+      { id: 'add', goal: 'add(a,b)', checkpoint: true, files: ['src/add.js'], tests: ['test/add.test.js'], check: 'node --test test/add.test.js' },
+      { id: 'mul', goal: 'mul(a,b)', files: ['src/mul.js'], tests: ['test/mul.test.js'], check: 'node --test test/mul.test.js' },
+    ] };
+    w(root, '.glite/plan.json', JSON.stringify(plan));
+    w(root, 'package.json', '{"type":"module"}');
+    assert.equal(sh(root, 'node', [GLITE, 'init']).code, 0);
+    assert.equal(commit(root, 'plan').code, 0);
+    w(root, 'src/add.js', ADD); w(root, 'test/add.test.js', ADD_TEST);
+    assert.equal(commit(root, 'add').code, 0);
+    // Subagent SessionStart does not clear checkpoint.json or inject builder routine.
+    const subSS = hook(root, { hookEventName: 'SessionStart', conversationId: 'sub1', rootConversationId: 'parent1' });
+    assert.deepEqual(subSS, {});
+    // Parent yielding while waiting on subagent (fullyIdle: false) stops cleanly without consuming checkpoint.json.
+    const parentWait = hook(root, { hookEventName: 'Stop', conversationId: 'parent1', rootConversationId: 'parent1', fullyIdle: false });
+    assert.equal(parentWait.decision, 'stop');
+    // Subagent finishes cleanly without Stop blocking it.
+    const subStop = hook(root, { hookEventName: 'Stop', conversationId: 'sub1', rootConversationId: 'parent1', fullyIdle: true });
+    assert.equal(subStop.decision, 'stop');
+    // Subagent PreToolUse still blocks protected writes (mul is now the current phase, so src/mul.js is allowed).
+    const subDeny = hook(root, { hookEventName: 'PreToolUse', conversationId: 'sub1', rootConversationId: 'parent1', toolCall: { id: 't', name: 'write_file', args: { Path: join(root, '.glite/plan.json') } } });
+    assert.equal(subDeny.decision, 'deny');
+    const subAllow = hook(root, { hookEventName: 'PreToolUse', conversationId: 'sub1', rootConversationId: 'parent1', toolCall: { id: 't', name: 'write_file', args: { Path: join(root, 'src/mul.js') } } });
+    assert.equal(subAllow.decision, 'allow');
+    // Parent finally finishes after subagent reports back (fullyIdle: true) -> checkpoint.json is still intact and pauses ONCE cleanly!
+    const parentPause = hook(root, { hookEventName: 'Stop', conversationId: 'parent1', rootConversationId: 'parent1', fullyIdle: true });
+    assert.equal(parentPause.decision, 'stop');
+    assert.match(parentPause.reason, /checkpoint reached after phase "add"/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

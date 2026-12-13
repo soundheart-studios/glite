@@ -7,18 +7,28 @@
 // the trailer "Glite-Proof: <phase>" is reachable from HEAD.
 
 import { spawnSync } from 'node:child_process';
-import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync, appendFileSync } from 'node:fs';
-import { join, resolve, relative, isAbsolute, basename } from 'node:path';
+import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, symlinkSync, writeFileSync, chmodSync, appendFileSync } from 'node:fs';
+import { join, resolve, relative, isAbsolute, basename, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
 const PLAN = '.glite/plan.json';
 const PLAN_DOC = '.glite/plan.md';
+const DRAFT_DIR = '.glite/draft';
+const DRAFT_PLAN = `${DRAFT_DIR}/plan.json`;
+const DRAFT_DOC = `${DRAFT_DIR}/plan.md`;
 const TRAILER = 'Glite-Proof';
-const PROTECTED_WORK = ['.glite/**', '.agents/**'];
+const PROTECTED_WORK = ['.glite/**', '.agents/**', '.claude/**', '.codex/**'];
 const PROTECTED = [...PROTECTED_WORK, '.git/**'];
+const ALL_CLIENTS = ['agy', 'claude', 'codex'];
+const BOOTSTRAP_WRITABLE = new Set([PLAN, PLAN_DOC, DRAFT_PLAN, DRAFT_DOC]);
+const GOVERNED_DRAFT_WRITABLE = new Set([DRAFT_PLAN, DRAFT_DOC]);
 const HOOK_MARKER = '# glite-managed';
+const HOOK_BLOCK_START = '# glite-managed:start';
+const HOOK_BLOCK_END = '# glite-managed:end';
+const GIT_HOOKS = ['pre-commit', 'commit-msg', 'post-commit', 'pre-push'];
+const NESTED_SKIP = new Set(['.git', 'node_modules', '.glite', '.agents', 'dist', 'build', '.next', 'target', 'vendor', '.venv', '__pycache__']);
 const STOP_CAP = 3;
 const STOP_TOTAL_CAP = 12;
 const NULL_DEV = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -61,6 +71,50 @@ function stateDir(root) {
   const d = join(gitDir(root), 'glite');
   mkdirSync(d, { recursive: true });
   return d;
+}
+
+export function configuredHooksPath(root) {
+  const r = git(['config', '--get', 'core.hooksPath'], { cwd: root, allow: true });
+  return r.ok && r.out.trim() ? r.out.trim() : null;
+}
+
+export function resolveHooksDir(root) {
+  const custom = configuredHooksPath(root);
+  if (!custom) return { dir: join(gitDir(root), 'hooks'), custom: null, repoRel: null };
+  const dir = isAbsolute(custom) ? custom : resolve(root, custom);
+  const rel = relative(real(root), real(dir)).split('\\').join('/');
+  const repoRel = rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel.replace(/\/+$/, '') : null;
+  return { dir, custom, repoRel };
+}
+
+function protectedWorkGlobs(root) {
+  const { repoRel } = resolveHooksDir(root);
+  return repoRel ? [...PROTECTED_WORK, `${repoRel}/**`] : PROTECTED_WORK;
+}
+
+function protectedAllGlobs(root) {
+  const { repoRel } = resolveHooksDir(root);
+  return repoRel ? [...PROTECTED, `${repoRel}/**`] : PROTECTED;
+}
+
+export function findNestedGitRepos(root, maxDepth = 3) {
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (!e.isDirectory() || NESTED_SKIP.has(e.name)) continue;
+      const full = join(dir, e.name);
+      if (existsSync(join(full, '.git'))) {
+        found.push(relative(root, full).split('\\').join('/'));
+        continue;
+      }
+      walk(full, depth + 1);
+    }
+  };
+  walk(root, 1);
+  return found.sort();
 }
 
 function isEmptyCell(s) {
@@ -258,7 +312,17 @@ function proofCommit(root, rev, phaseId) {
   return null;
 }
 
-export function phases(root, plan = loadPlan(root), rev = 'HEAD') {
+export function committedPlan(root, rev = 'HEAD') {
+  const head = git(['rev-parse', '-q', '--verify', `${rev}^{tree}`], { cwd: root, allow: true });
+  if (!head.ok) return null;
+  return planAtTree(root, head.out);
+}
+
+export function isInitialized(root) {
+  return existsSync(join(gitDir(root), 'glite', 'glite.mjs')) || existsSync(join(root, PLAN));
+}
+
+export function phases(root, plan = committedPlan(root), rev = 'HEAD') {
   if (!plan) return null;
   const done = doneIds(root, rev);
   const current = plan.phases.find(p => !done.has(p.id)) ?? null;
@@ -395,7 +459,7 @@ export function judge(root, base, tree, opts = {}) {
   const files = changed(root, base, tree);
   const allowMeta = process.env.GLITE_ALLOW_META === '1';
   if (basePlan && files.length) {
-    const meta = files.filter(f => matches(PROTECTED_WORK, f));
+    const meta = files.filter(f => matches(protectedWorkGlobs(root), f));
     if (meta.length && !allowMeta) {
       return { ok: false, reason: `protected glite/agent files cannot be changed without GLITE_ALLOW_META=1: ${meta.join(', ')}` };
     }
@@ -432,6 +496,201 @@ export function judge(root, base, tree, opts = {}) {
   return p.ok
     ? { ok: true, phase: st.current, reason: `phase "${st.current.id}" proven: passes with the change, fails without it`, steps }
     : { ok: false, reason: `phase "${st.current.id}" is not proven`, steps };
+}
+
+// ---------- digest (read-only surface-area extraction) ----------
+
+const CONFIG_DEP_RE = /(^|\/)(package\.json|Cargo\.toml|pyproject\.toml|go\.mod|requirements[^/]*\.txt|Dockerfile[^/]*|docker-compose[^/]*|\.env[^/]*|tsconfig\.json|[^/]*\.config\.[a-z0-9]+|schema\.[^/]+|[^/]*\.sql|migrations\/.*)$/i;
+const TEST_FILE_RE = /(^|\/)(test|tests|__tests__|spec|specs)\/|(\.|_)(test|spec)\.[a-z0-9]+$|_test\.go$|(^|\/)test_[^/]*\.py$/i;
+
+function capList(items, limit = 10) {
+  const arr = [...items];
+  if (arr.length <= limit) return arr.join(', ');
+  return `${arr.slice(0, limit).join(', ')} (+${arr.length - limit} more)`;
+}
+
+function diffPackageJsonDeps(root, file, baseRev, headRev) {
+  const load = rev => {
+    if (!rev) return {};
+    const r = git(['--no-optional-locks', 'show', `${rev}:${file}`], { cwd: root, allow: true });
+    if (!r.ok) return {};
+    try {
+      const pkg = JSON.parse(r.out);
+      return { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+    } catch { return {}; }
+  };
+  const before = load(baseRev), after = load(headRev);
+  const out = [];
+  for (const [k, v] of Object.entries(after)) {
+    if (!(k in before)) out.push(`+${k}@${v}`);
+    else if (before[k] !== v) out.push(`~${k}@${v}`);
+  }
+  for (const k of Object.keys(before)) {
+    if (!(k in after)) out.push(`-${k}`);
+  }
+  return out;
+}
+
+export function analyzeRange(root, baseRev, headRev, opts = {}) {
+  const doneBefore = opts.doneBefore ?? [];
+  const allTestGlobs = opts.testGlobs ?? [];
+  const diffArgs = extra => baseRev
+    ? ['--no-optional-locks', 'diff', ...extra, '--no-renames', baseRev, headRev]
+    : ['--no-optional-locks', 'show', '--format=', ...extra, '--no-renames', headRev];
+  const stat = git(diffArgs(['--shortstat']), { cwd: root, allow: true }).out.trim();
+  const nameStatusRaw = git(diffArgs(['--name-status']), { cwd: root, allow: true }).out;
+  const files = [];
+  for (const line of nameStatusRaw.split('\n').filter(Boolean)) {
+    const m = line.match(/^([AMDTRCU])\d*\t(.+)$/);
+    if (m) files.push({ status: m[1], path: m[2].trim() });
+  }
+  const configDeps = new Set();
+  const depChanges = new Set();
+  const retroactive = new Map();
+  for (const { path: f } of files) {
+    if (matches(PROTECTED_WORK, f)) continue;
+    if (CONFIG_DEP_RE.test(f)) {
+      configDeps.add(f);
+      if (f === 'package.json' || f.endsWith('/package.json')) {
+        for (const d of diffPackageJsonDeps(root, f, baseRev, headRev)) depChanges.add(d);
+      }
+    }
+    for (const dp of doneBefore) {
+      if (matches(dp.files, f) || matches(dp.tests, f)) {
+        if (!retroactive.has(dp.id)) retroactive.set(dp.id, new Set());
+        retroactive.get(dp.id).add(f);
+      }
+    }
+  }
+  const patch = git(diffArgs(['-U0']), { cwd: root, allow: true, raw: true }).out;
+  const exposed = new Set();
+  const tests = new Set();
+  let curFile = null, isTest = false, prevRustTestAttr = false;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('+++ b/')) {
+      curFile = line.slice(6).trim();
+      isTest = matches(allTestGlobs, curFile) || TEST_FILE_RE.test(curFile);
+      prevRustTestAttr = false;
+      continue;
+    }
+    if (line.startsWith('+++ ')) { curFile = null; prevRustTestAttr = false; continue; }
+    if (!curFile || matches(PROTECTED_WORK, curFile)) continue;
+    if (!line.startsWith('+') || line.startsWith('+++')) { prevRustTestAttr = false; continue; }
+    const body = line.slice(1);
+    if (isTest) {
+      let m = body.match(/^\s*(?:test|it)\s*\(\s*(['"`])(.+?)\1/);
+      if (m) { tests.add(m[2].trim()); prevRustTestAttr = false; continue; }
+      m = body.match(/^\s*(?:async\s+)?def\s+(test_[\w]+)\s*\(/);
+      if (m) { tests.add(m[1]); prevRustTestAttr = false; continue; }
+      m = body.match(/^\s*func\s+(Test[\w]+)\s*\(/);
+      if (m) { tests.add(m[1]); prevRustTestAttr = false; continue; }
+      if (/^\s*#\[(?:[\w:]*::)?test\b/.test(body)) { prevRustTestAttr = true; continue; }
+      if (prevRustTestAttr) {
+        m = body.match(/^\s*(?:async\s+)?fn\s+([\w]+)\s*\(/);
+        if (m) tests.add(m[1]);
+        prevRustTestAttr = false;
+        continue;
+      }
+      continue;
+    }
+    let m = body.match(/^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|type|interface|enum)\s+([A-Za-z_$][\w$]*)/);
+    if (m) exposed.add(m[1]);
+    else if ((m = body.match(/^(?:async\s+)?def\s+([A-Za-z][\w]*)\s*\(/))) exposed.add(m[1]);
+    else if ((m = body.match(/^class\s+([A-Za-z][\w]*)/))) exposed.add(m[1]);
+    else if ((m = body.match(/^func\s+(?:\([^)]*\)\s+)?([A-Z][\w]*)\s*\(/))) exposed.add(m[1]);
+    else if ((m = body.match(/^type\s+([A-Z][\w]*)\b/))) exposed.add(m[1]);
+    else if ((m = body.match(/^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:fn|struct|enum|trait|type|const)\s+([A-Za-z_][\w]*)/))) exposed.add(m[1]);
+    const route = body.match(/\b(?:app|router|server|fastify|hono)\.(get|post|put|patch|delete)\s*\(\s*(['"`])([^'"`]+)\2/i);
+    if (route) exposed.add(`${route[1].toUpperCase()} ${route[3]}`);
+  }
+  return { stat, files, exposed: [...exposed], tests: [...tests], configDeps: [...configDeps], depChanges: [...depChanges], retroactive };
+}
+
+function formatSurfaceLines(info, prefix = '- ') {
+  const lines = [];
+  if (info.exposed.length) lines.push(`${prefix}Surface: ${capList(info.exposed.map(s => `\`${s}\``))}`);
+  if (info.tests.length) lines.push(`${prefix}Tests: ${capList(info.tests.map(t => `\`${t}\``))}`);
+  if (info.depChanges.length || info.configDeps.length) {
+    const parts = [];
+    if (info.depChanges.length) parts.push(capList(info.depChanges.map(d => `\`${d}\``), 8));
+    const nonPkg = info.configDeps.filter(f => !(info.depChanges.length && (f === 'package.json' || f.endsWith('/package.json'))));
+    if (nonPkg.length) parts.push(capList(nonPkg.map(f => `\`${f}\``), 6));
+    lines.push(`${prefix}Deps/config: ${parts.join('; ')}`);
+  }
+  if (info.retroactive.size) {
+    const items = [...info.retroactive.entries()].map(([id, fs]) => `\`${id}\` (${[...fs].join(', ')})`);
+    lines.push(`${prefix}Touched done phases: ${items.join('; ')}`);
+  }
+  return lines;
+}
+
+export function digest(root, opts = {}) {
+  const st = phases(root);
+  if (!st) return 'no committed .glite/plan.json here';
+  const allTestGlobs = st.all.flatMap(p => p.tests ?? []);
+  if (opts.since) {
+    const info = analyzeRange(root, opts.since, 'HEAD', { testGlobs: allTestGlobs });
+    const log = git(['--no-optional-locks', 'log', '--oneline', `${opts.since}..HEAD`], { cwd: root, allow: true }).out;
+    const lines = [
+      `glite digest: ${opts.since}..HEAD${info.stat ? ` (${info.stat})` : ''}`,
+      ...(log ? log.split('\n').map(l => `  ${l}`) : []),
+      ...formatSurfaceLines(info),
+    ];
+    if (!formatSurfaceLines(info).length) lines.push('- No exported symbols, test cases, or config/dep changes detected.');
+    return lines.join('\n');
+  }
+  const donePhases = st.all.filter(p => st.done.has(p.id));
+  if (!donePhases.length) return 'glite digest: no phases proven yet.';
+  if (opts.phase) {
+    const idx = st.all.findIndex(p => p.id === opts.phase);
+    if (idx < 0) throw new Error(`unknown phase "${opts.phase}"`);
+    const p = st.all[idx];
+    if (!st.done.has(p.id)) throw new Error(`phase "${opts.phase}" is not proven yet`);
+    const sha = proofCommit(root, 'HEAD', p.id);
+    const parent = sha && git(['--no-optional-locks', 'rev-parse', '-q', '--verify', `${sha}^`], { cwd: root, allow: true }).ok ? `${sha}^` : null;
+    const doneBefore = st.all.slice(0, idx).filter(x => st.done.has(x.id));
+    const info = analyzeRange(root, parent, sha, { doneBefore, testGlobs: allTestGlobs });
+    const surf = formatSurfaceLines(info);
+    return [
+      `glite digest: phase \`${p.id}\` (\`${sha.slice(0, 7)}\`)${p.goal ? ` — ${p.goal}` : ''}${info.stat ? ` [${info.stat}]` : ''}`,
+      `Diff: \`git diff ${parent ? `${parent}..${sha}` : sha}\``,
+      ...(surf.length ? surf : ['- No exported symbols, test cases, or config/dep changes detected.']),
+    ].join('\n');
+  }
+  if (opts.last) {
+    const lastDone = donePhases[donePhases.length - 1];
+    const lastIdx = st.all.findIndex(p => p.id === lastDone.id);
+    let prevCpIdx = -1;
+    for (let i = lastIdx - 1; i >= 0; i--) if (st.all[i].checkpoint && st.done.has(st.all[i].id)) { prevCpIdx = i; break; }
+    const slice = st.all.slice(prevCpIdx + 1, lastIdx + 1).filter(p => st.done.has(p.id));
+    const doneBefore = prevCpIdx >= 0 ? st.all.slice(0, prevCpIdx + 1).filter(p => st.done.has(p.id)) : [];
+    let baseRev = null;
+    if (prevCpIdx >= 0) baseRev = proofCommit(root, 'HEAD', st.all[prevCpIdx].id);
+    else if (slice.length) {
+      const firstSha = proofCommit(root, 'HEAD', slice[0].id);
+      if (firstSha && git(['--no-optional-locks', 'rev-parse', '-q', '--verify', `${firstSha}^`], { cwd: root, allow: true }).ok) baseRev = `${firstSha}^`;
+    }
+    const info = analyzeRange(root, baseRev, 'HEAD', { doneBefore, testGlobs: allTestGlobs });
+    const surf = formatSurfaceLines(info);
+    return [
+      `glite digest (latest slice: ${slice.map(p => `\`${p.id}\``).join(' → ')})${info.stat ? ` [${info.stat}]` : ''}`,
+      `Diff: \`git diff ${baseRev ? `${baseRev}..HEAD` : 'HEAD'}\``,
+      ...(surf.length ? surf : ['- No exported symbols, test cases, or config/dep changes detected.']),
+    ].join('\n');
+  }
+  const lines = [`glite digest: ${donePhases.length}/${st.all.length} phases proven${st.current ? ` (current: ${st.current.id})` : ' (all done)'}`];
+  for (const p of donePhases) {
+    const idx = st.all.findIndex(x => x.id === p.id);
+    const sha = proofCommit(root, 'HEAD', p.id);
+    if (!sha) continue;
+    const parent = git(['--no-optional-locks', 'rev-parse', '-q', '--verify', `${sha}^`], { cwd: root, allow: true }).ok ? `${sha}^` : null;
+    const doneBefore = st.all.slice(0, idx).filter(x => st.done.has(x.id));
+    const info = analyzeRange(root, parent, sha, { doneBefore, testGlobs: allTestGlobs });
+    lines.push('', `### \`${p.id}\` (\`${sha.slice(0, 7)}\`)${p.goal ? ` — ${p.goal}` : ''}${info.stat ? ` [${info.stat}]` : ''}`);
+    const surf = formatSurfaceLines(info);
+    lines.push(...(surf.length ? surf : [`- Files: ${capList(info.files.map(f => `\`${f.path}\``), 8)}`]));
+  }
+  return lines.join('\n');
 }
 
 // ---------- git hooks ----------
@@ -508,6 +767,13 @@ function postCommit(root) {
         if (log) out.push(...log.split('\n').map(l => `  ${l}`));
       }
     }
+    const doneBefore = prevCpIdx >= 0 ? st.all.slice(0, prevCpIdx + 1).filter(p => st.done.has(p.id)) : [];
+    const surfInfo = analyzeRange(root, baseRev, 'HEAD', { doneBefore, testGlobs: st.all.flatMap(p => p.tests ?? []) });
+    const surfLines = formatSurfaceLines(surfInfo, '  - ');
+    if (surfLines.length) {
+      out.push('glite: surface area since last checkpoint:');
+      out.push(...surfLines);
+    }
     // Push .glite/plan.md Checkpoint Guide rows + Non-goals verbatim (compaction-proof).
     const docFile = join(root, PLAN_DOC);
     if (existsSync(docFile)) {
@@ -526,11 +792,12 @@ function postCommit(root) {
         out.push(...doc.nonGoals.map(g => `- ${g}`));
       }
     }
+    const diffRange = baseRev ? `${baseRev}..HEAD` : 'HEAD';
     out.push(
-      `glite: checkpoint reached — pause and give the user a 4-part Checkpoint Brief before starting phase "${st.current.id}":`,
-      `  1) What's newly playable / observable (plain English since last checkpoint, mapped to ${PLAN_DOC}, not a raw file dump)`,
+      `glite: checkpoint reached — first run a fresh read-only \`research\` subagent on \`git diff ${diffRange}\` + \`${PLAN_DOC}\` (unbiased audit: 30s data-flow trace, unplanned assumptions/shortcuts, and 2-3 clickable file:line spots carrying 80% of the logic/risk), then pause and give the user a 4-part Checkpoint Brief before starting phase "${st.current.id}":`,
+      `  1) What's newly playable + 30-second trace (plain English since last checkpoint, mapped to ${PLAN_DOC}, with entry-point → side-effects flow)`,
       '  2) Try it yourself (1-2 concrete commands or steps the user can run right now)',
-      `  3) Decisions & drift check (anything inferred, adjusted, or deferred vs ${PLAN_DOC}, confirming non-goals still held)`,
+      `  3) Fresh-eyes audit & where to look (subagent findings vs ${PLAN_DOC}, non-goals check, and 2-3 clickable file:line pointers to the core logic)`,
       `  4) Next up (phase "${st.current.id}" — pause for "go on" or course corrections)`,
     );
     process.stderr.write(out.join('\n') + '\n');
@@ -584,9 +851,10 @@ function prePush(root, stdin) {
   return 0;
 }
 
-// ---------- Antigravity hooks ----------
+// ---------- Agent hooks (shared core + agy / claude / codex adapters) ----------
 
 const WRITE_TOOLS = /^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$/;
+const CLAUDE_WRITE_TOOLS = /^(Write|Edit|MultiEdit|NotebookEdit)$/;
 const BYPASS = [
   [/--no-ver\w*\b/, 'skipping git hooks (--no-verify)'],
   [/\bcommit\b[^|;&\r\n]*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)/, 'skipping git hooks (commit -n)'],
@@ -595,11 +863,32 @@ const BYPASS = [
   [/\bgit\s+(\S+\s+)*?(-c(\s|\S+=)|--config-env\b)/, 'running git with -c/--config-env overrides'],
   [/\b(GIT_DIR|GIT_INDEX_FILE|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM|GLITE_PROVING|GLITE_ALLOW_META)=/, 'overriding git or glite environment'],
   [/\bgit\b[^|;&\r\n]*\b(commit-tree|update-ref|update-index|replace|filter-branch|rebase|reset\s+--soft|--amend)\b/, 'rewriting history or committing around the hooks'],
+  [/\bglite(?:\.mjs)?\s+(apply-plan|uninstall|init)\b/, 'running a human-only glite lifecycle command'],
 ];
+const GIT_COMMIT_CMD = /\bgit\b[^|;&\r\n]*\bcommit\b/;
 const GIT_STEP = String.raw`git\s+(add|commit|push|status|log|diff|show)\b[^;|&<>\x60$\r\n]*`;
 const GIT_ONLY = new RegExp(`^${GIT_STEP}(?:[ \\t]*&&[ \\t]*${GIT_STEP})*$`);
-const PROTECTED_MENTION = /(\.git\/hooks|\.git\/glite|\.glite\/|\.agents\/)/;
+const PROTECTED_MENTION = /(\.git\/hooks|\.git\/glite|\.glite\/|\.agents\/|\.claude\/|\.codex\/)/;
 const MUTATING = /(>|\brm\b|\bmv\b|\bcp\b|\bsed\s+-i|\btee\b|\bchmod\b|\bln\b|\btruncate\b|\bperl\s+-[a-z]*i|writeFile|open\()/;
+
+function stripBenignRedirects(cmd) {
+  return cmd
+    .replace(/(?:^|[\s;|&(])(?:[0-9]*&?>>?\s*(?:\/dev\/null|NUL)\b|[0-9]*>&[0-9]+\b)/g, ' ')
+    .replace(/=>|->|>=/g, ' ');
+}
+
+function protectedMentionRe(root) {
+  const { repoRel } = resolveHooksDir(root);
+  if (!repoRel) return PROTECTED_MENTION;
+  const esc = repoRel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(\\.git\\/hooks|\\.git\\/glite|\\.glite\\/|\\.agents\\/|\\.claude\\/|\\.codex\\/|${esc}(?:\\/|$|\\s|['"]))`);
+}
+
+// Extract all file paths touched by a Codex `apply_patch` payload.
+export function patchPaths(text) {
+  if (typeof text !== 'string') return [];
+  return [...text.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/gm)].map(m => m[1]);
+}
 
 // Real path of p, or of its nearest existing parent (a file may not exist yet).
 function real(p) {
@@ -620,33 +909,54 @@ function relPath(root, p, cwd) {
   return r.startsWith('..') ? null : r.split('\\').join('/');
 }
 
-export function agyPreToolUse(root, ev) {
+function checkShell(root, cmd, opts = {}) {
   const st = phases(root);
-  if (!st) return { decision: 'allow' };
+  const bootstrap = !st && isInitialized(root);
+  if (!st && !bootstrap) return { decision: 'allow' };
+  const s = String(cmd ?? '');
+  for (const [re, what] of BYPASS) if (re.test(s)) return { decision: 'deny', reason: `glite: refused, ${what}. Commits go through the git hooks, which prove the phase.` };
+  if (bootstrap && GIT_COMMIT_CMD.test(s)) return { decision: 'deny', reason: 'glite: refused, no plan is committed yet. Ask the person to review .glite/plan.json and run `glite apply-plan` (or `git commit`) from their terminal.' };
+  if (protectedMentionRe(root).test(s) && MUTATING.test(stripBenignRedirects(s))) return { decision: 'deny', reason: "glite: refused, the plan, the hooks and glite's records are changed only by the person." };
+  // agy's sandbox keeps the agent out of .git (hooks and .git/glite included).
+  // Leaving the sandbox is allowed only for plain git bookkeeping/push.
+  if (opts.bypassSandbox && !GIT_ONLY.test(s.trim())) return { decision: 'deny', reason: 'glite: refused, only plain `git add/commit/push/status/log/diff/show` may run outside the sandbox.' };
+  return { decision: 'allow' };
+}
+
+function checkWritePaths(root, paths, cwd) {
+  const st = phases(root);
+  const bootstrap = !st && isInitialized(root);
+  if (!st && !bootstrap) return { decision: 'allow' };
+  for (const p of paths) {
+    const rel = relPath(root, p, cwd);
+    if (rel === null) continue;
+    if (bootstrap && BOOTSTRAP_WRITABLE.has(rel)) continue;
+    if (st && GOVERNED_DRAFT_WRITABLE.has(rel)) continue;
+    if (matches(protectedAllGlobs(root), rel)) return { decision: 'deny', reason: `glite: refused, ${rel} is the plan, a hook or glite's records; only the person changes those.` };
+    if (st) {
+      const g = governs(st, rel);
+      if (g?.kind === 'future') return { decision: 'deny', reason: `glite: refused, ${rel} belongs to phase "${g.phase.id}", but phase "${st.current.id}" comes first. Finish and commit it.` };
+    }
+  }
+  return { decision: 'allow' };
+}
+
+export function agyPreToolUse(root, ev) {
   const name = ev.toolCall?.name ?? '';
   const args = ev.toolCall?.args ?? {};
-  if (name === 'run_command') {
-    const cmd = String(args.CommandLine ?? args.command ?? '');
-    for (const [re, what] of BYPASS) if (re.test(cmd)) return { decision: 'deny', reason: `glite: refused, ${what}. Commits go through the git hooks, which prove the phase.` };
-    if (PROTECTED_MENTION.test(cmd) && MUTATING.test(cmd)) return { decision: 'deny', reason: "glite: refused, the plan, the hooks and glite's records are changed only by the person." };
-    // agy's sandbox keeps the agent out of .git (hooks and .git/glite included).
-    // Leaving the sandbox is allowed only for plain git bookkeeping/push.
-    if (args.BypassSandbox && !GIT_ONLY.test(cmd.trim())) return { decision: 'deny', reason: 'glite: refused, only plain `git add/commit/push/status/log/diff/show` may run outside the sandbox.' };
-    return { decision: 'allow' };
-  }
-  if (WRITE_TOOLS.test(name)) {
-    const rel = relPath(root, args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path, ev.cwd);
-    if (rel === null) return { decision: 'allow' };
-    if (matches(PROTECTED, rel)) return { decision: 'deny', reason: `glite: refused, ${rel} is the plan, a hook or glite's records; only the person changes those.` };
-    const g = governs(st, rel);
-    if (g?.kind === 'future') return { decision: 'deny', reason: `glite: refused, ${rel} belongs to phase "${g.phase.id}", but phase "${st.current.id}" comes first. Finish and commit it.` };
-  }
+  if (name === 'run_command') return checkShell(root, args.CommandLine ?? args.command ?? '', { bypassSandbox: Boolean(args.BypassSandbox) });
+  if (WRITE_TOOLS.test(name)) return checkWritePaths(root, [args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path], ev.cwd);
   return { decision: 'allow' };
 }
 
 export function report(root) {
   const st = phases(root);
-  if (!st) return 'no .glite/plan.json here';
+  if (!st) {
+    if (existsSync(join(root, PLAN))) return `glite report: uncommitted plan draft at ${PLAN} — review and run \`glite apply-plan\` to activate.`;
+    if (existsSync(join(root, DRAFT_PLAN))) return `glite report: uncommitted plan draft at ${DRAFT_PLAN} — review and run \`glite apply-plan\` to activate.`;
+    if (isInitialized(root)) return 'glite report: initialized, no plan yet — run `/glite-plan` or create `.glite/plan.json`, then run `glite apply-plan`.';
+    return 'no .glite/plan.json here';
+  }
   const total = st.all.length;
   const doneCount = st.all.filter(p => st.done.has(p.id)).length;
   const lines = [
@@ -677,46 +987,61 @@ export function report(root) {
   const dirty = statusOut.split('\n').filter(Boolean).map(l => l.slice(3));
   lines.push('');
   lines.push(dirty.length ? `Working tree: ${dirty.length} changed file(s): ${dirty.join(', ')}` : 'Working tree: clean');
+  if (existsSync(join(root, DRAFT_PLAN))) {
+    lines.push(`Pending plan draft: ${DRAFT_PLAN} (run \`glite apply-plan\` to approve and commit)`);
+  }
   if (st.current) {
     lines.push(`Next check: \`${st.current.check}\` (files: ${st.current.files.join(', ')}; tests: ${st.current.tests.join(', ') || 'none'})`);
   }
   return lines.join('\n');
 }
 
-export function routine(root) {
+export function routine(root, opts = {}) {
+  const client = opts.client ?? 'agy';
   const st = phases(root);
-  if (!st) return null;
+  if (!st) {
+    if (!isInitialized(root)) return null;
+    if (existsSync(join(root, PLAN)) || existsSync(join(root, DRAFT_PLAN))) {
+      return `glite is initialized here, and an uncommitted plan draft exists (${existsSync(join(root, PLAN)) ? PLAN : DRAFT_PLAN}). It is not active yet — finish editing \`${PLAN}\` / \`${PLAN_DOC}\`, validate with \`node .glite/glite.mjs validate\`, and ask the user to approve and commit it with \`glite apply-plan\`. Do not commit the plan yourself or start implementing phases until it is committed.`;
+    }
+    return `glite is initialized here with no committed plan yet. Run \`/glite-plan\` (or follow the \`glite-plan\` skill) to interview the user and write \`${PLAN}\` + \`${PLAN_DOC}\`, validate with \`node .glite/glite.mjs validate\`, and ask the user to approve and commit it with \`glite apply-plan\`. Do not commit the plan yourself.`;
+  }
   const list = st.all.map(p => `- ${st.done.has(p.id) ? '[done]' : p === st.current ? '[CURRENT]' : '[later]'}${p.checkpoint ? ' [checkpoint]' : ''} ${p.id}${p.goal ? `: ${p.goal}` : ''} (files ${p.files.join(', ')}; tests ${p.tests.join(', ') || 'none'}; check \`${p.check}\`)`).join('\n');
-  if (!st.current) return `glite: every phase is done.\n${list}\nIf you are tracking phases with \`update_steps\`, mark all phases done.`;
+  if (!st.current) return `glite: every phase is done.\n${list}${client === 'agy' ? '\nIf you are tracking phases with `update_steps`, mark all phases done.' : ''}`;
   const cpNote = st.current.checkpoint ? ` Phase "${st.current.id}" is a checkpoint: once committed, summarize progress and stop for user review.` : '';
   const docNote = existsSync(join(root, PLAN_DOC)) ? ` Read \`${PLAN_DOC}\` before editing — it holds the locked decisions, non-goals, and design specs.` : '';
-  return `glite governs this repository. Phases run in order; only the current one may be worked on.\n${list}\n\nCurrent phase: "${st.current.id}".${cpNote}${docNote} Mirror the phases above in \`update_steps\` (done / in_progress / pending) and update it as each phase is committed so the user sees live progress. Routine: 1) write a test for it (in its tests) that fails now; 2) run \`${st.current.check}\` and see it fail; 3) write the code (in its files) until it passes; 4) commit with plain \`git add -A && git commit -m "<phase>: <what>"\`. The commit hook proves the phase: the check must pass with your change and fail with the code put back. If a commit is refused, read why and fix the work; never bypass hooks or edit .glite/, .agents/ or .git/.`;
+  const trackNote = client === 'agy' ? ' Mirror the phases above in `update_steps` (done / in_progress / pending) and update it as each phase is committed so the user sees live progress.' : '';
+  return `glite governs this repository. Phases run in order; only the current one may be worked on.\n${list}\n\nCurrent phase: "${st.current.id}".${cpNote}${docNote}${trackNote} Routine: 1) write a test for it (in its tests) that fails now; 2) run \`${st.current.check}\` and see it fail; 3) write the code (in its files) until it passes; 4) commit with plain \`git add -A && git commit -m "<phase>: <what>"\`. The commit hook proves the phase: the check must pass with your change and fail with the code put back. If a commit is refused, read why and fix the work; never bypass hooks or edit .glite/, .agents/, .claude/, .codex/ or .git/.`;
 }
 
-export function agyStop(root, ev) {
+export function checkStop(root, sessionKey = 'none', client = 'agy') {
   const st = phases(root);
   if (!st || !st.current) return { decision: 'stop' };
   const base = baseTree(root);
   const tree = workTree(root);
   const headSha = git(['rev-parse', '-q', '--verify', 'HEAD'], { cwd: root, allow: true }).out;
+  const dirtyFiles = changed(root, base, tree);
+  // Pause cleanly when the agent only wrote a Day-2 plan draft under .glite/draft/.
+  if (dirtyFiles.length && dirtyFiles.every(f => f.startsWith(`${DRAFT_DIR}/`))) {
+    return { decision: 'stop', reason: `glite: plan draft ready in ${DRAFT_DIR}/ — review and run \`glite apply-plan\` from your terminal (or remove ${DRAFT_DIR}/ to resume phase "${st.current.id}")` };
+  }
   // Pause once at a checkpoint phase when just committed and working tree is clean.
   const cpFile = join(stateDir(root), 'checkpoint.json');
   if (existsSync(cpFile)) {
     let cp = null;
     try { cp = JSON.parse(readFileSync(cpFile, 'utf8')); } catch {}
-    if (cp && cp.sha === headSha && !changed(root, base, tree).length) {
+    if (cp && cp.sha === headSha && !dirtyFiles.length) {
       rmSync(cpFile, { force: true });
       return { decision: 'stop', reason: `glite: checkpoint reached after phase "${cp.phase}" (${headSha.slice(0, 7)}); pausing for review before phase "${st.current.id}"\n\n${report(root)}` };
     }
     if (!cp || cp.sha !== headSha) rmSync(cpFile, { force: true });
   }
-  // Cap stops that make no progress (and total stops on a single phase). agy's
-  // continuationActive proved unreliable live (false on every continuation), so
-  // progress is judged by the work itself: HEAD, working tree, and phase count.
+  // Cap stops that make no progress (and total stops on a single phase).
+  // Progress is judged by the work itself: HEAD, working tree, and phase count.
   const f = join(stateDir(root), 'stops.json');
   let n = {};
   try { n = JSON.parse(readFileSync(f, 'utf8')); } catch {}
-  const key = ev.conversationId ?? 'none';
+  const key = sessionKey ?? 'none';
   const sig = `${headSha}:${tree}`;
   const prev = n[key] ?? {};
   const count = prev.sig === sig ? (prev.count ?? 0) + 1 : 1;
@@ -724,24 +1049,37 @@ export function agyStop(root, ev) {
   n[key] = { sig, count, doneCount: st.done.size, total }; writeFileSync(f, JSON.stringify(n));
   if (count > STOP_CAP) return { decision: 'stop', reason: `glite: stopping after ${STOP_CAP} continuations without progress; phase "${st.current.id}" is still not proven\n\n${report(root)}` };
   if (total > STOP_TOTAL_CAP) return { decision: 'stop', reason: `glite: stopping after ${STOP_TOTAL_CAP} continuations without completing phase "${st.current.id}"\n\n${report(root)}` };
-  const go = reason => ({ decision: 'continue', reason: `glite: not done. ${reason}\n\n${routine(root)}` });
-  if (!changed(root, base, tree).length) return go(`Phase "${st.current.id}" has no commit proving it yet, and nothing is in progress. Start it.`);
+  const go = reason => ({ decision: 'continue', reason: `glite: not done. ${reason}\n\n${routine(root, { client })}` });
+  if (!dirtyFiles.length) return go(`Phase "${st.current.id}" has no commit proving it yet, and nothing is in progress. Start it.`);
   const v = judge(root, base, tree);
   if (!v.ok) return go(`${v.reason}.\n${(v.steps ?? []).join('\n')}`);
   if (v.phase) return go(`Your change proves phase "${v.phase.id}" but is not committed. Commit it: git add -A && git commit -m "${v.phase.id}: ..."`);
   return go('You have uncommitted changes. Commit them, then carry on with the current phase.');
 }
 
+export function agyStop(root, ev) {
+  if (ev.rootConversationId && ev.conversationId && ev.conversationId !== ev.rootConversationId) {
+    return { decision: 'stop' };
+  }
+  // Yield cleanly without consuming checkpoint.json or STOP_CAP while waiting
+  // for a background task or subagent to finish.
+  if (ev.fullyIdle === false) return { decision: 'stop' };
+  return checkStop(root, ev.conversationId ?? 'none', 'agy');
+}
+
 export function agy(root, ev) {
+  const isSubagent = Boolean(ev.rootConversationId && ev.conversationId && ev.conversationId !== ev.rootConversationId);
   switch (ev.hookEventName) {
     case 'PreToolUse': return agyPreToolUse(root, ev);
     case 'Stop': return agyStop(root, ev);
     case 'SessionStart':
+      if (isSubagent) return {};
       // Clear any checkpoint marker left by an earlier session or manual commit.
       rmSync(join(stateDir(root), 'checkpoint.json'), { force: true });
       // fall through to inject initial routine
     case 'PreInvocation': {
-      const text = routine(root);
+      if (isSubagent) return {};
+      const text = routine(root, { client: 'agy' });
       if (!text) return {};
       // Inject only when it changes: injected steps stay in history.
       const f = join(stateDir(root), 'injected.json');
@@ -755,6 +1093,69 @@ export function agy(root, ev) {
     case 'PostInvocation': return { injectSteps: [], terminationBehavior: '' };
     default: return {};
   }
+}
+
+export function claude(root, ev) {
+  const eventName = ev.hook_event_name ?? '';
+  if (eventName === 'PreToolUse') {
+    const name = ev.tool_name ?? '';
+    const input = ev.tool_input ?? {};
+    let res = { decision: 'allow' };
+    if (name === 'Bash') res = checkShell(root, input.command ?? '');
+    else if (CLAUDE_WRITE_TOOLS.test(name)) res = checkWritePaths(root, [input.file_path ?? input.notebook_path ?? input.path], ev.cwd);
+    if (res.decision === 'deny') {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: res.reason } };
+    }
+    return null;
+  }
+  if (eventName === 'SessionStart') {
+    if (ev.agent_id) return null;
+    if (!ev.source || ev.source === 'startup') rmSync(join(stateDir(root), 'checkpoint.json'), { force: true });
+    const text = routine(root, { client: 'claude' });
+    return text ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } } : null;
+  }
+  if (eventName === 'Stop') {
+    if (ev.agent_id) return null;
+    const res = checkStop(root, ev.session_id ?? 'claude', 'claude');
+    if (res.decision === 'continue') return { decision: 'block', reason: res.reason };
+    return null;
+  }
+  return null;
+}
+
+export function codex(root, ev) {
+  const eventName = ev.hook_event_name ?? '';
+  if (eventName === 'PreToolUse') {
+    const name = ev.tool_name ?? '';
+    const input = ev.tool_input ?? {};
+    let res = { decision: 'allow' };
+    if (name === 'Bash' || name === 'shell' || name === 'exec_command') {
+      const cmd = Array.isArray(input.command) ? input.command.join(' ') : (input.command ?? input.cmd ?? '');
+      res = checkShell(root, cmd);
+    } else if (name === 'apply_patch') {
+      const text = input.command ?? input.input ?? input.patch ?? '';
+      res = checkWritePaths(root, patchPaths(text), ev.cwd);
+    } else if (CLAUDE_WRITE_TOOLS.test(name) || WRITE_TOOLS.test(name)) {
+      res = checkWritePaths(root, [input.file_path ?? input.path ?? input.Path], ev.cwd);
+    }
+    if (res.decision === 'deny') {
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: res.reason } };
+    }
+    return null;
+  }
+  if (eventName === 'SessionStart') {
+    if (ev.agent_id || ev.is_subagent) return null;
+    rmSync(join(stateDir(root), 'checkpoint.json'), { force: true });
+    const text = routine(root, { client: 'codex' });
+    return text ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } } : null;
+  }
+  if (eventName === 'Stop') {
+    if (ev.agent_id || ev.is_subagent) return null;
+    const res = checkStop(root, ev.session_id ?? ev.thread_id ?? 'codex', 'codex');
+    if (res.decision === 'continue') return { decision: 'block', reason: res.reason };
+    return null;
+  }
+  return null;
 }
 
 // ---------- init and status ----------
@@ -777,10 +1178,12 @@ This repository's work is a list of phases in \`.glite/plan.json\`. They run in 
 6. Repeat for the next phase until every phase is done.
 
 ## Checkpoint Brief (required when a \`"checkpoint": true\` phase commits)
-Pause and present these 4 items before starting the next phase:
-1. **What's newly playable / observable** — plain English since the last checkpoint, mapped to \`.glite/plan.md\` (not a raw file dump).
+Before writing the brief, invoke a **fresh read-only subagent** (\`research\` in \`agy\`, read-only \`Agent\` in Claude Code, or a read-only subagent in Codex — fresh eyes, not the builder) on the exact \`git diff <prev-checkpoint>..HEAD\` range printed by \`post-commit\` plus \`.glite/plan.md\`. Ask it for: (a) a 30-second data-flow trace, (b) any unplanned assumptions, shortcuts, new deps, or sharp edges, and (c) the 2–3 exact \`file:line\` spots carrying 80% of the logic/risk.
+
+Then pause and present this 4-part Checkpoint Brief before starting the next phase:
+1. **What's newly playable + 30-second trace** — plain English since the last checkpoint, mapped to \`.glite/plan.md\`, with the entry-point → side-effects flow (not a raw file dump).
 2. **Try it yourself** — 1–2 concrete commands or steps the user can run right now.
-3. **Decisions & drift check** — anything inferred, adjusted, or deferred vs \`.glite/plan.md\`, plus explicit confirmation that non-goals still held.
+3. **Fresh-eyes audit & where to look** — the \`research\` subagent's unplanned choices/shortcuts/drift check vs \`.glite/plan.md\`, confirmation that non-goals held, and **2–3 clickable \`file:line\` links** to the core logic worth reading directly.
 4. **Next up** — the next \`phase.id\`, then pause for \`"go on"\` or course corrections.
 
 If a commit or a tool call is refused, read the reason and fix the work. Never skip hooks
@@ -799,6 +1202,35 @@ Show the user where this repository is in its \`.glite/plan.json\` phases.
 1. Run \`node .glite/glite.mjs report\` (read-only; do not modify files or commit anything).
 2. Present the phase report table clearly to the user.
 3. Mirror the phases in \`update_steps\` (\`done\` / \`in_progress\` / \`pending\`) so the live checklist matches.
+`;
+
+const REVIEW_SKILL = `---
+name: glite-review
+description: Give the user a fast, unbiased walkthrough of what changed across glite phases (combining deterministic \`glite digest\` git facts with a fresh read-only \`research\` subagent audit). Use whenever the user runs /glite-review or asks to understand, review, or catch up on what was built.
+---
+
+# glite-review
+
+Help the user understand what changed and why in ~2 minutes — **read-only**, never edit files or commit anything.
+
+## 1. Extract deterministic git facts
+Run \`node .glite/glite.mjs digest\` (or \`node .glite/glite.mjs digest --last\` if the user only asked about the latest slice, or \`--phase <id>\` / \`--since <rev>\`). This gives zero-hallucination facts from git: exposed exports/routes, test names, dependency/config touches, and any retroactive edits to earlier done phases.
+
+## 2. Run a fresh-eyes read-only subagent
+Invoke a read-only subagent (\`research\` in \`agy\`, read-only \`Agent\` in Claude Code, or a read-only subagent in Codex — fresh context, no sunk-cost bias from writing the code) with:
+- The diff range(s) from \`glite digest\` (or \`git diff\`)
+- \`.glite/plan.md\` (if present) for locked decisions and non-goals
+Ask the subagent to inspect the actual diff and return ONLY:
+1. **30-second trace:** how data flows from entry point → side effects (≤5 crisp bullets).
+2. **Unplanned choices & sharp edges:** assumptions not in \`plan.md\`, shortcuts, error-handling gaps, new abstractions/deps, or subtle risks.
+3. **Read these 2–3 spots:** exact \`file:line\` ranges for the 30–50 lines carrying 80% of the logic or risk.
+
+## 3. Present the Comprehension Brief
+Synthesize both layers concisely for the user:
+1. **How it works (30-second trace)** — plain English entry-point → side-effects flow.
+2. **Surface area & ripples** — exposed exports/routes, deps/config changes, test coverage, and any retroactive edits to earlier phases (straight from \`glite digest\`).
+3. **Fresh-eyes findings** — unplanned assumptions, shortcuts, drift vs \`.glite/plan.md\`, and confirmation of non-goals.
+4. **Read these 2–3 spots** — clickable \`file://\` links with line ranges so the user knows the exact few lines worth reading directly, plus 1–2 commands to try it themselves.
 `;
 
 const PLAN_ONTOLOGY = `# Planning ontology (bundled by glite init)
@@ -840,6 +1272,10 @@ Turn a rough goal into two paired artifacts — **never write production code** 
 
 **Single source of truth:** never duplicate \`files\` globs or \`check\` commands in \`plan.md\`. Reference phases only by \`phase.id\`.
 
+## Where to write
+- **Initial plan (no plan committed in \`HEAD\` yet):** write directly to \`.glite/plan.json\` and \`.glite/plan.md\`.
+- **Updating an already-committed plan:** write proposed updates to \`.glite/draft/plan.json\` and \`.glite/draft/plan.md\` (the committed plan stays locked until the user applies the draft).
+
 ## 1. Silent recon (\`basis: observed\`)
 Inspect the repo first (structure, language, test runner, existing \`.glite/plan.json\` and \`.glite/plan.md\`). Follow the bundled ontology in [references/ontology.yaml](./references/ontology.yaml) (\`intent\`, \`action\`, \`epistemics\`, \`write_policy\`, \`surface area\`, \`signal\`, \`materiality\`, \`worth\`). Never ask the user anything the repo already answers.
 
@@ -849,7 +1285,7 @@ Close the 5 \`intent\` slots before slicing phases:
 - **constraints**: stack, boundaries, compatibility, cost/time limits
 - **success criteria**: concrete observable behavior (push back on vague goals like "fast" or "clean")
 - **non-goals**: what is explicitly out of scope
-- **mode**: \`build\` (pause at checkpoints for review) vs \`goal\` (unattended end-to-end)
+- **mode**: \`build\` (pause at checkpoints for review) vs \`unattended\` (omit checkpoints so \`glite\`'s \`Stop\` hook runs phase-to-phase automatically; \`/goal\` is optional)
 
 **Questioning rules:**
 - Only ask about \`basis: assumed\` choices with real **materiality** (decisions that change phase boundaries, \`surface area\`, files, or checks). Skip low-signal trivia.
@@ -859,10 +1295,10 @@ Close the 5 \`intent\` slots before slicing phases:
 ## 3. Vertical phase slicing (\`action\` + \`dependency.requires\`)
 Slice into ordered, thin vertical phases mapped to \`action\` (\`preconditions\` → phase order by hard \`requires\`; \`expected effect\` → concise \`goal\` + \`files\`; \`verification\` → \`tests\` + \`check\`):
 - Every \`check\` must turn \`modality: desired\` into \`actual\`/\`verified\` AND **fail when \`files\` are reverted while \`tests\` are kept**. For brand-new files, specify behavioral assertions (not just an import check).
-- On 4+ phase plans in \`build\` mode, add \`"checkpoint": true\` at major surface-area boundaries so \`glite\` pauses with a full report for review. Omit checkpoints in unattended \`goal\` mode.
+- On 4+ phase plans in \`build\` mode, add \`"checkpoint": true\` at major surface-area boundaries so \`glite\` pauses with a full report for review. Omit checkpoints in unattended mode.
 
 ## 4. Transcribe \`.glite/plan.md\` (5 fixed sections)
-Never leave interview decisions stranded in chat. Write \`.glite/plan.md\` (or \`<name>.plan.md\` if drafting outside \`.glite/\`) with these 5 concise sections:
+Never leave interview decisions stranded in chat. Write \`.glite/plan.md\` (or \`.glite/draft/plan.md\` when updating a governed repo) with these 5 concise sections:
 1. **Worth & Objective** — 1–2 lines on what changes and why the lift is worth it.
 2. **Decisions & Epistemics** — every interview answer logged as \`basis: confirmed\`, plus remaining \`basis: inferred\`/\`assumed\` choices marked explicitly so the user can veto them.
 3. **Non-goals & Constraints** — explicit out-of-scope boundaries so fresh implementing agents don't drift.
@@ -870,66 +1306,362 @@ Never leave interview decisions stranded in chat. Write \`.glite/plan.md\` (or \
 5. **Checkpoint Guide** — table of every \`phase.id\` → what is observable/playable when it lands and what to verify at each checkpoint.
 
 ## 5. Validate and confirm (\`write_policy: confirm\`)
-1. Validate both artifacts together via \`node .glite/glite.mjs validate <plan.json>\` (auto-checks sibling \`plan.md\`, or pass \`validate - --doc <plan.md>\`) and fix all errors/warnings — every \`phase.id\` in \`plan.json\` must appear in \`plan.md\`.
-2. Show the user the \`Worth & Objective\` summary, any remaining \`basis: assumed\` items, the paired plan artifacts, and the exact commit step (initial \`git add -A && git commit -m "plan"\`, or \`GLITE_ALLOW_META=1 git commit -m "plan: ..."\` on an already-governed repo).
-3. Wait for explicit confirmation. Never edit protected \`.glite/\` files on a governed repo or start implementing phases until the user approves and commits the plan.
+1. Validate both artifacts together via \`node .glite/glite.mjs validate\` (or \`node .glite/glite.mjs validate .glite/draft/plan.json\` for an update) and fix all errors/warnings — every \`phase.id\` in \`plan.json\` must appear in \`plan.md\`.
+2. Show the user the \`Worth & Objective\` summary, any remaining \`basis: assumed\` items, the paired plan artifacts, and tell them to run \`glite apply-plan\` from their terminal to approve and commit it.
+3. Wait for explicit confirmation. Never run \`glite apply-plan\`, commit the plan yourself, or start implementing phases until the user approves and commits the plan.
 `;
 
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const HOOK_BLOCK_RE = new RegExp(`^${escapeRe(HOOK_BLOCK_START)}[\\s\\S]*?^${escapeRe(HOOK_BLOCK_END)}\\r?\\n?`, 'm');
+
+function chainedHookBlock(h, hookRunner, portable) {
+  const lines = [HOOK_BLOCK_START];
+  if (portable) {
+    lines.push(`_glite_runner="$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git rev-parse --git-common-dir 2>/dev/null)/glite/glite.mjs"`);
+    if (h === 'pre-push') {
+      lines.push(
+        'if [ -f "$_glite_runner" ]; then',
+        '  _glite_in=$(mktemp)',
+        '  cat > "$_glite_in"',
+        '  node "$_glite_runner" hook pre-push "$@" < "$_glite_in" || { _glite_rc=$?; rm -f "$_glite_in"; exit $_glite_rc; }',
+        '  exec < "$_glite_in"',
+        '  rm -f "$_glite_in"',
+        'fi',
+      );
+    } else {
+      lines.push(`[ -f "$_glite_runner" ] && { node "$_glite_runner" hook ${h} "$@" || exit $?; }`);
+    }
+  } else if (h === 'pre-push') {
+    lines.push(
+      '_glite_in=$(mktemp)',
+      'cat > "$_glite_in"',
+      `node ${JSON.stringify(hookRunner)} hook pre-push "$@" < "$_glite_in" || { _glite_rc=$?; rm -f "$_glite_in"; exit $_glite_rc; }`,
+      'exec < "$_glite_in"',
+      'rm -f "$_glite_in"',
+    );
+  } else {
+    lines.push(`node ${JSON.stringify(hookRunner)} hook ${h} "$@" || exit $?`);
+  }
+  lines.push(HOOK_BLOCK_END);
+  return lines.join('\n') + '\n';
+}
+
+function standaloneHookScript(h, hookRunner, portable) {
+  if (portable) {
+    return [
+      '#!/bin/sh',
+      HOOK_MARKER,
+      `_glite_runner="$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git rev-parse --git-common-dir 2>/dev/null)/glite/glite.mjs"`,
+      `[ -f "$_glite_runner" ] && exec node "$_glite_runner" hook ${h} "$@"`,
+      'exit 0',
+      '',
+    ].join('\n');
+  }
+  return `#!/bin/sh\n${HOOK_MARKER}\nexec node ${JSON.stringify(hookRunner)} hook ${h} "$@"\n`;
+}
+
+function injectChainedBlock(existingContent, block) {
+  if (HOOK_BLOCK_RE.test(existingContent)) return existingContent.replace(HOOK_BLOCK_RE, block);
+  if (existingContent.startsWith('#!')) {
+    const nl = existingContent.indexOf('\n');
+    if (nl === -1) return `${existingContent}\n${block}`;
+    return `${existingContent.slice(0, nl + 1)}${block}${existingContent.slice(nl + 1)}`;
+  }
+  return `#!/bin/sh\n${block}${existingContent}`;
+}
+
+function removeIfEmpty(dir) {
+  try { if (readdirSync(dir).length === 0) rmdirSync(dir); } catch {}
+}
+
+function isGliteEntry(entry, hookSub) {
+  return Array.isArray(entry?.hooks) && entry.hooks.some(h => typeof h?.command === 'string' && h.command.includes(`hook ${hookSub}`));
+}
+
+function mergeHookFile(file, hookSub, entriesByEvent, opts = {}) {
+  let obj = {};
+  if (existsSync(file)) {
+    try { obj = JSON.parse(readFileSync(file, 'utf8')); }
+    catch { if (!opts.force) throw new Error(`refusing to overwrite invalid JSON in ${file}; fix it or pass --force`); }
+  }
+  const hooks = (obj.hooks && typeof obj.hooks === 'object' && !Array.isArray(obj.hooks)) ? { ...obj.hooks } : {};
+  for (const [ev, newEntry] of Object.entries(entriesByEvent)) {
+    const prev = Array.isArray(hooks[ev]) ? hooks[ev].filter(e => !isGliteEntry(e, hookSub)) : [];
+    hooks[ev] = [...prev, newEntry];
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ ...obj, hooks }, null, 2) + '\n');
+}
+
+function unmergeHookFile(file, hookSub) {
+  if (!existsSync(file)) return;
+  try {
+    const obj = JSON.parse(readFileSync(file, 'utf8'));
+    if (!obj || typeof obj !== 'object' || !obj.hooks || typeof obj.hooks !== 'object') return;
+    let changedAny = false;
+    for (const ev of Object.keys(obj.hooks)) {
+      if (!Array.isArray(obj.hooks[ev])) continue;
+      const kept = obj.hooks[ev].filter(e => !isGliteEntry(e, hookSub));
+      if (kept.length !== obj.hooks[ev].length) changedAny = true;
+      if (kept.length) obj.hooks[ev] = kept;
+      else delete obj.hooks[ev];
+    }
+    if (!changedAny) return;
+    if (Object.keys(obj.hooks).length === 0) delete obj.hooks;
+    if (Object.keys(obj).length === 0) rmSync(file, { force: true });
+    else writeFileSync(file, JSON.stringify(obj, null, 2) + '\n');
+  } catch {}
+}
+
+function writeSkills(skillsRoot) {
+  mkdirSync(join(skillsRoot, 'glite'), { recursive: true });
+  mkdirSync(join(skillsRoot, 'glite-status'), { recursive: true });
+  mkdirSync(join(skillsRoot, 'glite-review'), { recursive: true });
+  mkdirSync(join(skillsRoot, 'glite-plan', 'references'), { recursive: true });
+  writeFileSync(join(skillsRoot, 'glite', 'SKILL.md'), SKILL);
+  writeFileSync(join(skillsRoot, 'glite-status', 'SKILL.md'), STATUS_SKILL);
+  writeFileSync(join(skillsRoot, 'glite-review', 'SKILL.md'), REVIEW_SKILL);
+  writeFileSync(join(skillsRoot, 'glite-plan', 'SKILL.md'), PLAN_SKILL);
+  writeFileSync(join(skillsRoot, 'glite-plan', 'references', 'ontology.yaml'), PLAN_ONTOLOGY);
+}
+
+function parseClients(raw) {
+  if (!raw || raw === 'all') return [...ALL_CLIENTS];
+  const list = (Array.isArray(raw) ? raw : String(raw).split(',')).map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (list.includes('all')) return [...ALL_CLIENTS];
+  const invalid = list.filter(c => !ALL_CLIENTS.includes(c));
+  if (invalid.length) throw new Error(`unknown client(s): ${invalid.join(', ')} (expected: ${ALL_CLIENTS.join(', ')} or all)`);
+  return [...new Set(list)];
+}
+
 export function init(root, opts = {}) {
+  const clients = parseClients(opts.clients);
+  if (!opts.allowNested) {
+    const nested = findNestedGitRepos(root);
+    if (nested.length) {
+      throw new Error(
+        `detected nested git repo(s) under ${root}: ${nested.join(', ')}.\n` +
+        `glite governs one git repo per session — hooks in ${root} will not govern commits inside nested repos.\n` +
+        `Run \`cd ${nested[0]} && glite init\` (and launch your agent there), or pass --allow-nested to initialize ${root} anyway.`
+      );
+    }
+  }
+  const { dir: hooksDir, custom: customHooksPath, repoRel: hooksRepoRel } = resolveHooksDir(root);
+  const hookRunner = join(gitDir(root), 'glite', 'glite.mjs');
+  const portable = Boolean(hooksRepoRel);
+  const hooksFile = join(root, '.agents', 'hooks.json');
+  let existingAgy = {};
+  if (clients.includes('agy') && existsSync(hooksFile)) {
+    try { existingAgy = JSON.parse(readFileSync(hooksFile, 'utf8')); }
+    catch { if (!opts.force) throw new Error(`refusing to overwrite invalid JSON in ${hooksFile}; fix it or pass --force`); }
+  }
   const src = readFileSync(SELF);
   mkdirSync(join(root, '.glite'), { recursive: true });
   const local = join(root, '.glite', 'glite.mjs');
   if (resolve(SELF) !== resolve(local)) writeFileSync(local, src);
-  // Keep the executed hook copy inside .git/glite/ so agy's workspace sandbox
-  // prevents the agent from overwriting the hook runner via node -e / python -c.
-  const hookRunner = join(stateDir(root), 'glite.mjs');
+  // Keep the executed hook copy inside .git/glite/ so workspace sandboxes
+  // prevent agents from overwriting the hook runner via node -e / python -c.
+  mkdirSync(join(gitDir(root), 'glite'), { recursive: true });
   if (resolve(SELF) !== resolve(hookRunner)) writeFileSync(hookRunner, src);
-  if (!existsSync(join(root, PLAN))) {
-    writeFileSync(join(root, PLAN), JSON.stringify({ phases: [{ id: 'first', goal: 'describe it', files: ['src/**'], tests: ['src/**/*.test.*'], check: 'npm test' }] }, null, 2) + '\n');
-  }
-  const gitHooks = ['pre-commit', 'commit-msg', 'post-commit', 'pre-push'];
-  const hooksDir = join(gitDir(root), 'hooks');
   mkdirSync(hooksDir, { recursive: true });
-  if (!opts.force) {
-    for (const h of gitHooks) {
-      const f = join(hooksDir, h);
-      if (existsSync(f)) {
-        const cur = readFileSync(f, 'utf8');
-        if (!cur.includes(HOOK_MARKER) && !cur.includes(`hook ${h} "$@"`)) {
-          throw new Error(`refusing to overwrite existing git hook ${f}; back it up or pass --force`);
-        }
-      }
-    }
+  const installedClients = [];
+  if (clients.includes('agy')) {
+    const cmd = `node ${JSON.stringify(hookRunner)} hook agy`;
+    const gliteHooks = {
+      SessionStart: [{ type: 'command', command: cmd, timeout: 30 }],
+      PreInvocation: [{ type: 'command', command: cmd, timeout: 30 }],
+      PreToolUse: [{ matcher: '', hooks: [{ type: 'command', command: cmd, timeout: 30 }] }],
+      Stop: [{ type: 'command', command: cmd, timeout: 600 }],
+    };
+    mkdirSync(join(root, '.agents'), { recursive: true });
+    writeFileSync(hooksFile, JSON.stringify({ ...existingAgy, glite: gliteHooks }, null, 2) + '\n');
+    installedClients.push('agy (.agents/hooks.json)');
   }
-  // Absolute path to the sandbox-protected copy in .git/glite/: agy may resolve
-  // relative hook commands against its launch dir.
-  const cmd = `node ${JSON.stringify(hookRunner)} hook agy`;
-  const gliteHooks = {
-    SessionStart: [{ type: 'command', command: cmd, timeout: 30 }],
-    PreInvocation: [{ type: 'command', command: cmd, timeout: 30 }],
-    PreToolUse: [{ matcher: '', hooks: [{ type: 'command', command: cmd, timeout: 30 }] }],
-    Stop: [{ type: 'command', command: cmd, timeout: 600 }],
-  };
-  mkdirSync(join(root, '.agents', 'skills', 'glite'), { recursive: true });
-  mkdirSync(join(root, '.agents', 'skills', 'glite-status'), { recursive: true });
-  mkdirSync(join(root, '.agents', 'skills', 'glite-plan', 'references'), { recursive: true });
-  const hooksFile = join(root, '.agents', 'hooks.json');
-  let existing = {};
-  if (existsSync(hooksFile)) {
-    try { existing = JSON.parse(readFileSync(hooksFile, 'utf8')); }
-    catch { if (!opts.force) throw new Error(`refusing to overwrite invalid JSON in ${hooksFile}; fix it or pass --force`); }
+  if (clients.includes('agy') || clients.includes('codex')) {
+    writeSkills(join(root, '.agents', 'skills'));
   }
-  writeFileSync(hooksFile, JSON.stringify({ ...existing, glite: gliteHooks }, null, 2) + '\n');
-  writeFileSync(join(root, '.agents', 'skills', 'glite', 'SKILL.md'), SKILL);
-  writeFileSync(join(root, '.agents', 'skills', 'glite-status', 'SKILL.md'), STATUS_SKILL);
-  writeFileSync(join(root, '.agents', 'skills', 'glite-plan', 'SKILL.md'), PLAN_SKILL);
-  writeFileSync(join(root, '.agents', 'skills', 'glite-plan', 'references', 'ontology.yaml'), PLAN_ONTOLOGY);
-  for (const h of gitHooks) {
+  if (clients.includes('claude')) {
+    const claudeCmd = `node ${JSON.stringify(hookRunner)} hook claude`;
+    mergeHookFile(join(root, '.claude', 'settings.json'), 'claude', {
+      SessionStart: { matcher: '', hooks: [{ type: 'command', command: claudeCmd, timeout: 30 }] },
+      PreToolUse: { matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: claudeCmd, timeout: 30 }] },
+      Stop: { matcher: '', hooks: [{ type: 'command', command: claudeCmd, timeout: 600 }] },
+    }, opts);
+    writeSkills(join(root, '.claude', 'skills'));
+    installedClients.push('claude (.claude/settings.json)');
+  }
+  if (clients.includes('codex')) {
+    const codexCmd = `node ${JSON.stringify(hookRunner)} hook codex`;
+    mergeHookFile(join(root, '.codex', 'hooks.json'), 'codex', {
+      SessionStart: { hooks: [{ type: 'command', command: codexCmd, timeout: 30 }] },
+      PreToolUse: { matcher: 'Bash|apply_patch', hooks: [{ type: 'command', command: codexCmd, timeout: 30 }] },
+      Stop: { hooks: [{ type: 'command', command: codexCmd, timeout: 600 }] },
+    }, opts);
+    installedClients.push('codex (.codex/hooks.json)');
+  }
+  const chained = [];
+  for (const h of GIT_HOOKS) {
     const f = join(hooksDir, h);
-    writeFileSync(f, `#!/bin/sh\n${HOOK_MARKER}\nexec node ${JSON.stringify(hookRunner)} hook ${h} "$@"\n`);
+    const hasFile = existsSync(f);
+    const cur = hasFile ? readFileSync(f, 'utf8') : '';
+    const isStandalone = hasFile && cur.includes(HOOK_MARKER) && !cur.includes(HOOK_BLOCK_START);
+    if (!opts.force && hasFile && !isStandalone) {
+      writeFileSync(f, injectChainedBlock(cur, chainedHookBlock(h, hookRunner, portable)));
+      chained.push(h);
+    } else {
+      writeFileSync(f, standaloneHookScript(h, hookRunner, portable));
+    }
     chmodSync(f, 0o755);
   }
-  return `glite set up in ${root}: ${PLAN}, .git/glite/glite.mjs, .agents/hooks.json, .agents/skills/{glite,glite-status,glite-plan}, git hooks (${gitHooks.join(', ')}).\nEdit the plan, then commit it yourself.`;
+  const hookSummary = customHooksPath
+    ? `git hooks in ${customHooksPath} (${GIT_HOOKS.join(', ')}${chained.length ? `; chained: ${chained.join(', ')}` : ''})`
+    : `git hooks (${GIT_HOOKS.join(', ')}${chained.length ? `; chained: ${chained.join(', ')}` : ''})`;
+  const nextStep = existsSync(join(root, PLAN))
+    ? 'Review .glite/plan.json, then run `glite apply-plan` (or `git add -A && git commit -m "plan"`) to activate.'
+    : 'Next: launch `agy`, `claude`, or `codex` here and run `/glite-plan` (or create `.glite/plan.json`), then run `glite apply-plan` to lock and commit it.';
+  return `glite set up in ${root}: .git/glite/glite.mjs, ${installedClients.join(', ')}, skills ({glite,glite-status,glite-review,glite-plan}), ${hookSummary}.\n${nextStep}`;
+}
+
+export function uninstall(root, opts = {}) {
+  const { dir: hooksDir } = resolveHooksDir(root);
+  const unchained = [], removedHooks = [];
+  for (const h of GIT_HOOKS) {
+    const f = join(hooksDir, h);
+    if (!existsSync(f)) continue;
+    const cur = readFileSync(f, 'utf8');
+    if (HOOK_BLOCK_RE.test(cur)) {
+      writeFileSync(f, cur.replace(HOOK_BLOCK_RE, ''));
+      unchained.push(h);
+    } else if (cur.includes(HOOK_MARKER)) {
+      rmSync(f, { force: true });
+      removedHooks.push(h);
+    }
+  }
+  rmSync(join(gitDir(root), 'glite'), { recursive: true, force: true });
+  const hooksFile = join(root, '.agents', 'hooks.json');
+  if (existsSync(hooksFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(hooksFile, 'utf8'));
+      if (parsed && typeof parsed === 'object' && 'glite' in parsed) {
+        delete parsed.glite;
+        if (Object.keys(parsed).length === 0) rmSync(hooksFile, { force: true });
+        else writeFileSync(hooksFile, JSON.stringify(parsed, null, 2) + '\n');
+      }
+    } catch {}
+  }
+  unmergeHookFile(join(root, '.claude', 'settings.json'), 'claude');
+  unmergeHookFile(join(root, '.codex', 'hooks.json'), 'codex');
+  for (const base of ['.agents', '.claude']) {
+    for (const s of ['glite', 'glite-status', 'glite-review', 'glite-plan']) {
+      rmSync(join(root, base, 'skills', s), { recursive: true, force: true });
+    }
+    removeIfEmpty(join(root, base, 'skills'));
+    removeIfEmpty(join(root, base));
+  }
+  removeIfEmpty(join(root, '.codex'));
+  rmSync(join(root, '.glite', 'glite.mjs'), { force: true });
+  rmSync(join(root, DRAFT_DIR), { recursive: true, force: true });
+  const kept = [];
+  for (const f of [PLAN, PLAN_DOC]) {
+    if (!existsSync(join(root, f))) continue;
+    if (opts.purge) rmSync(join(root, f), { force: true });
+    else kept.push(f);
+  }
+  removeIfEmpty(join(root, '.glite'));
+  const parts = [];
+  if (removedHooks.length) parts.push(`removed hooks (${removedHooks.join(', ')})`);
+  if (unchained.length) parts.push(`unchained hooks (${unchained.join(', ')})`);
+  parts.push('removed .git/glite, agent hook entries (.agents/.claude/.codex), .glite/glite.mjs');
+  if (kept.length) parts.push(`kept ${kept.join(', ')} (pass --purge to remove)`);
+  return `glite uninstalled from ${root}: ${parts.join('; ')}.`;
+}
+
+export function applyPlan(root, args = []) {
+  let srcPath = null, docPath = null, message = null, noCommit = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--doc' && args[i + 1]) { docPath = args[++i]; continue; }
+    if ((a === '-m' || a === '--message') && args[i + 1]) { message = args[++i]; continue; }
+    if (a === '--no-commit') { noCommit = true; continue; }
+    if (!a.startsWith('-') && !srcPath) srcPath = a;
+  }
+  const destPlan = join(root, PLAN);
+  const destDoc = join(root, PLAN_DOC);
+  const draftPlan = join(root, DRAFT_PLAN);
+  const draftDoc = join(root, DRAFT_DOC);
+  const fromDraft = !srcPath && existsSync(draftPlan);
+  const effectivePlan = srcPath ? resolve(root, srcPath) : (fromDraft ? draftPlan : destPlan);
+  if (!existsSync(effectivePlan)) {
+    throw new Error(`no plan found at ${DRAFT_PLAN} or ${PLAN}`);
+  }
+  let effectiveDoc = docPath ? resolve(root, docPath) : null;
+  if (!effectiveDoc) {
+    if (srcPath) {
+      const sibling = /\.json$/i.test(effectivePlan) ? effectivePlan.replace(/\.json$/i, '.md') : null;
+      if (sibling && existsSync(sibling)) effectiveDoc = sibling;
+    } else if (fromDraft) {
+      if (existsSync(draftDoc)) effectiveDoc = draftDoc;
+      else if (existsSync(destDoc)) effectiveDoc = destDoc;
+    } else if (existsSync(destDoc)) {
+      effectiveDoc = destDoc;
+    }
+  }
+  const rawText = readFileSync(effectivePlan, 'utf8');
+  let parsed;
+  try { parsed = JSON.parse(rawText); } catch (e) {
+    console.error(`glite: invalid JSON in ${effectivePlan}: ${e.message}`);
+    return 1;
+  }
+  const docText = effectiveDoc ? readFileSync(effectiveDoc, 'utf8') : null;
+  const res = validatePlan(parsed, { docText, checkDoc: true });
+  for (const w of res.warnings) console.log(`WARN: ${w}`);
+  for (const e of res.errors) console.error(`ERROR: ${e}`);
+  if (!res.ok) {
+    console.error(`NOT OK: ${res.errors.length} error(s); plan not applied`);
+    return 1;
+  }
+  const wasCommitted = Boolean(committedPlan(root));
+  mkdirSync(join(root, '.glite'), { recursive: true });
+  if (resolve(effectivePlan) !== resolve(destPlan)) writeFileSync(destPlan, rawText);
+  if (effectiveDoc && resolve(effectiveDoc) !== resolve(destDoc)) writeFileSync(destDoc, docText);
+  if (existsSync(join(root, DRAFT_DIR))) rmSync(join(root, DRAFT_DIR), { recursive: true, force: true });
+  const stagePaths = ['.glite'];
+  if (!wasCommitted) {
+    for (const d of ['.agents', '.claude', '.codex']) if (existsSync(join(root, d))) stagePaths.push(d);
+  }
+  git(['add', '-A', '--', ...stagePaths], { cwd: root });
+  const changedMeta = git(['status', '--porcelain', '--', ...stagePaths], { cwd: root });
+  if (!changedMeta) {
+    console.log(`glite: plan is already committed and up to date (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'})`);
+    return 0;
+  }
+  if (noCommit) {
+    console.log(`glite: validated and staged ${stagePaths.join(', ')} (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'}). Commit with:\n  GLITE_ALLOW_META=1 git commit -m ${JSON.stringify(message ?? (wasCommitted ? 'plan: update' : 'plan'))}`);
+    return 0;
+  }
+  // Check for unrelated already-staged files so we don't sweep them into the plan commit.
+  const allStatus = git(['status', '--porcelain', '-uall'], { cwd: root, raw: true }).split('\n').filter(Boolean);
+  const unrelatedStaged = allStatus.filter(line => {
+    const idx = line[0];
+    if (idx === ' ' || idx === '?') return false;
+    const p = line.slice(3).split(' -> ').pop();
+    return !stagePaths.some(sp => p === sp || p.startsWith(`${sp}/`));
+  });
+  const hasHead = git(['rev-parse', '-q', '--verify', 'HEAD'], { cwd: root, allow: true }).ok;
+  if (unrelatedStaged.length && !hasHead) {
+    throw new Error('other files are already staged on an unborn branch; unstage them or re-run `glite apply-plan --no-commit`');
+  }
+  const commitMsgText = message ?? (wasCommitted ? 'plan: update' : 'plan');
+  const commitArgs = unrelatedStaged.length
+    ? ['commit', '--only', '-m', commitMsgText, '--', ...stagePaths]
+    : ['commit', '-m', commitMsgText];
+  git(commitArgs, { cwd: root, env: { ...process.env, GLITE_ALLOW_META: '1' } });
+  const sha = git(['rev-parse', '--short', 'HEAD'], { cwd: root });
+  console.log(`glite: applied and committed plan (${parsed.phases.length} phase${parsed.phases.length === 1 ? '' : 's'}, ${sha})`);
+  return 0;
 }
 
 // ---------- main ----------
@@ -960,6 +1692,23 @@ export function main(argv) {
     }
     return 0;
   }
+  if (cmd === 'hook' && (sub === 'claude' || sub === 'codex')) {
+    let ev = {};
+    try {
+      ev = JSON.parse(readStdin() || '{}');
+      const root = repoRoot(ev.cwd || process.cwd());
+      const out = sub === 'claude' ? claude(root, ev) : codex(root, ev);
+      log(root, ev, out);
+      if (out) process.stdout.write(JSON.stringify(out) + '\n');
+      return 0;
+    } catch (e) {
+      if (ev.hook_event_name === 'PreToolUse') {
+        process.stderr.write(`glite hook failed: ${e.message}\n`);
+        return 2;
+      }
+      return 0;
+    }
+  }
   if (cmd === 'validate') {
     const args = [sub, ...rest].filter(Boolean);
     let target = null, docPath = null;
@@ -989,15 +1738,39 @@ export function main(argv) {
     if (sub === 'pre-push') return prePush(root, readStdin());
     throw new Error(`unknown hook ${sub}`);
   }
-  if (cmd === 'init') { console.log(init(root, { force: [sub, ...rest].includes('--force') })); return 0; }
+  const flags = [sub, ...rest].filter(Boolean);
+  if (cmd === 'init') {
+    let clients = null;
+    for (let i = 0; i < flags.length; i++) {
+      if (flags[i] === '--clients' && flags[i + 1]) clients = flags[++i];
+      else if (flags[i].startsWith('--clients=')) clients = flags[i].slice('--clients='.length);
+    }
+    console.log(init(root, { force: flags.includes('--force'), allowNested: flags.includes('--allow-nested'), clients }));
+    return 0;
+  }
+  if (cmd === 'uninstall') {
+    console.log(uninstall(root, { purge: flags.includes('--purge') }));
+    return 0;
+  }
+  if (cmd === 'apply-plan') return applyPlan(root, flags);
   if (cmd === 'status' || !cmd) { console.log(routine(root) ?? 'no .glite/plan.json here'); return 0; }
   if (cmd === 'report') { console.log(report(root)); return 0; }
+  if (cmd === 'digest') {
+    let since = null, phase = null, last = false;
+    for (let i = 0; i < flags.length; i++) {
+      if (flags[i] === '--last') last = true;
+      else if (flags[i] === '--since' && flags[i + 1]) since = flags[++i];
+      else if (flags[i] === '--phase' && flags[i + 1]) phase = flags[++i];
+    }
+    console.log(digest(root, { since, phase, last }));
+    return 0;
+  }
   if (cmd === 'prove') {
     const v = judge(root, baseTree(root), workTree(root));
     console.log([...(v.steps ?? []), `${v.ok ? 'ok' : 'NOT OK'}: ${v.reason}`].join('\n'));
     return v.ok ? 0 : 1;
   }
-  console.error('usage: glite init | status | report | validate [file|-] [--doc file] | prove | hook <agy|pre-commit|commit-msg|post-commit|pre-push>');
+  console.error('usage: glite init [--clients agy,claude,codex|all] [--allow-nested] [--force] | uninstall [--purge] | apply-plan [file] [--doc file] [-m msg] [--no-commit] | status | report | digest [--last|--since rev|--phase id] | validate [file|-] [--doc file] | prove | hook <agy|claude|codex|pre-commit|commit-msg|post-commit|pre-push>');
   return 2;
 }
 
