@@ -1415,7 +1415,7 @@ export function routine(root, opts = {}) {
   return `glite governs this repository. Phases run in order; only the current one may be worked on.\n${list}\n\nCurrent phase: "${st.current.id}".${cpNote}${docNote}${trackNote} Routine: 1) write a test for it (in its tests) that fails now; 2) run \`${st.current.check}\` and see it fail; 3) write the code (in its files) until it passes; 4) commit with plain \`git add -A && git commit -m "<phase>: <what>"\`. The commit hook proves the phase: the check must pass with your change and fail with the code put back. If a commit is refused, read why and fix the work; never bypass hooks or edit .glite/, .agents/, .claude/, .codex/ or .git/.${note}`;
 }
 
-export function checkStop(root, sessionKey = 'none', client = 'agy') {
+export function checkStop(root, sessionKey = 'none', client = 'agy', opts = {}) {
   const st = phases(root);
   if (!st || !st.current) return { decision: 'stop' };
   const base = baseTree(root);
@@ -1426,16 +1426,19 @@ export function checkStop(root, sessionKey = 'none', client = 'agy') {
   if (dirtyFiles.length && dirtyFiles.every(f => f.startsWith(`${DRAFT_DIR}/`))) {
     return { decision: 'stop', reason: `glite: plan draft ready in ${DRAFT_DIR}/ — review and run \`glite apply-plan\` from your terminal (or remove ${DRAFT_DIR}/ to resume phase "${st.current.id}")` };
   }
-  // Pause once at a checkpoint phase when just committed and working tree is clean.
+  // Pause at a checkpoint phase when just committed and working tree is clean.
+  // sticky (Claude Code, Codex): the pause holds across stops until the user
+  // replies (releaseCheckpoint), so waiting on background work does not use it up.
+  // Otherwise (agy, which skips Stop while not fullyIdle): the first stop uses it.
   const cpFile = join(stateDir(root), 'checkpoint.json');
   if (existsSync(cpFile)) {
     let cp = null;
     try { cp = JSON.parse(readFileSync(cpFile, 'utf8')); } catch {}
-    if (cp && cp.sha === headSha && !dirtyFiles.length) {
-      rmSync(cpFile, { force: true });
+    if (cp && cp.sha === headSha && !dirtyFiles.length && !cp.released) {
+      if (!opts.sticky) rmSync(cpFile, { force: true });
       return { decision: 'stop', reason: `glite: checkpoint reached after phase "${cp.phase}" (${headSha.slice(0, 7)}); pausing for review before phase "${st.current.id}"\n\n${report(root)}` };
     }
-    if (!cp || cp.sha !== headSha) rmSync(cpFile, { force: true });
+    if (!cp || cp.sha !== headSha || cp.released) rmSync(cpFile, { force: true });
   }
   // Cap stops that make no progress (and total stops on a single phase).
   // Progress is judged by the work itself: HEAD, working tree, and phase count.
@@ -1456,6 +1459,27 @@ export function checkStop(root, sessionKey = 'none', client = 'agy') {
   if (!v.ok) return go(`${v.reason}.\n${(v.steps ?? []).join('\n')}`);
   if (v.phase) return go(`Your change proves phase "${v.phase.id}" but is not committed. Commit it: git add -A && git commit -m "${v.phase.id}: ..."`);
   return go('You have uncommitted changes. Commit them, then carry on with the current phase.');
+}
+
+// Prompts the harness writes on its own (background task or subagent reports,
+// messages from other sessions, scheduled wakeups) arrive as UserPromptSubmit
+// wrapped in a leading tag, and Codex turns a Stop block into a prompt that
+// starts with "glite:". Neither is the user answering a checkpoint.
+export function isAutomatedPrompt(prompt) {
+  const p = String(prompt ?? '').trimStart();
+  return /^<[a-z][\w-]*[\s>]/i.test(p) || p.startsWith('glite:');
+}
+
+// The user replied: the checkpoint pause is over, so the next stop enforces
+// the current phase again.
+export function releaseCheckpoint(root, prompt) {
+  if (isAutomatedPrompt(prompt)) return;
+  const cpFile = join(stateDir(root), 'checkpoint.json');
+  if (!existsSync(cpFile)) return;
+  let cp = null;
+  try { cp = JSON.parse(readFileSync(cpFile, 'utf8')); } catch {}
+  if (!cp) { rmSync(cpFile, { force: true }); return; }
+  if (!cp.released) writeFileSync(cpFile, JSON.stringify({ ...cp, released: true }));
 }
 
 export function agyStop(root, ev) {
@@ -1515,9 +1539,13 @@ export function claude(root, ev) {
     const text = routine(root, { client: 'claude' });
     return text ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } } : null;
   }
+  if (eventName === 'UserPromptSubmit') {
+    if (!ev.agent_id) releaseCheckpoint(root, ev.prompt);
+    return null;
+  }
   if (eventName === 'Stop') {
     if (ev.agent_id) return null;
-    const res = checkStop(root, ev.session_id ?? 'claude', 'claude');
+    const res = checkStop(root, ev.session_id ?? 'claude', 'claude', { sticky: true });
     if (res.decision === 'continue') return { decision: 'block', reason: res.reason };
     return null;
   }
@@ -1550,9 +1578,13 @@ export function codex(root, ev) {
     const text = routine(root, { client: 'codex' });
     return text ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } } : null;
   }
+  if (eventName === 'UserPromptSubmit') {
+    if (!ev.agent_id && !ev.is_subagent) releaseCheckpoint(root, ev.prompt);
+    return null;
+  }
   if (eventName === 'Stop') {
     if (ev.agent_id || ev.is_subagent) return null;
-    const res = checkStop(root, ev.session_id ?? ev.thread_id ?? 'codex', 'codex');
+    const res = checkStop(root, ev.session_id ?? ev.thread_id ?? 'codex', 'codex', { sticky: true });
     if (res.decision === 'continue') return { decision: 'block', reason: res.reason };
     return null;
   }
@@ -1984,6 +2016,7 @@ export function init(root, opts = {}) {
     mergeHookFile(join(root, '.claude', 'settings.json'), 'claude', {
       SessionStart: { matcher: '', hooks: [{ type: 'command', command: claudeCmd, timeout: 30 }] },
       PreToolUse: { matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', hooks: [{ type: 'command', command: claudeCmd, timeout: 30 }] },
+      UserPromptSubmit: { hooks: [{ type: 'command', command: claudeCmd, timeout: 30 }] },
       Stop: { matcher: '', hooks: [{ type: 'command', command: claudeCmd, timeout: 600 }] },
     }, opts);
     writeSkills(join(root, '.claude', 'skills'));
@@ -1994,6 +2027,7 @@ export function init(root, opts = {}) {
     mergeHookFile(join(root, '.codex', 'hooks.json'), 'codex', {
       SessionStart: { hooks: [{ type: 'command', command: codexCmd, timeout: 30 }] },
       PreToolUse: { matcher: 'Bash|apply_patch', hooks: [{ type: 'command', command: codexCmd, timeout: 30 }] },
+      UserPromptSubmit: { hooks: [{ type: 'command', command: codexCmd, timeout: 30 }] },
       Stop: { hooks: [{ type: 'command', command: codexCmd, timeout: 600 }] },
     }, opts);
     installedClients.push('codex (.codex/hooks.json)');

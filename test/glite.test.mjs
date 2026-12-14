@@ -438,6 +438,50 @@ test('checkpoint phases emit a full report on commit, pause Stop once, then resu
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+for (const client of ['claude', 'codex']) {
+  test(`${client}: checkpoint pause holds across stops until the user replies (background reports do not end it)`, () => {
+    const dir = mkdtempSync(join(tmpdir(), `glite-cp-${client}-`));
+    const root = join(dir, 'r');
+    try {
+      mkdirSync(root);
+      git(root, 'init', '-q', '-b', 'main');
+      git(root, 'config', 'user.email', 't@t');
+      git(root, 'config', 'user.name', 't');
+      const plan = { phases: [
+        { id: 'add', goal: 'add(a,b)', checkpoint: true, files: ['src/add.js'], tests: ['test/add.test.js'], check: 'node --test test/add.test.js' },
+        { id: 'mul', goal: 'mul(a,b)', files: ['src/mul.js'], tests: ['test/mul.test.js'], check: 'node --test test/mul.test.js' },
+      ] };
+      w(root, '.glite/plan.json', JSON.stringify(plan));
+      w(root, 'package.json', '{"type":"module"}');
+      assert.equal(sh(root, 'node', [GLITE, 'init', '--clients', client]).code, 0);
+      const hooksFile = client === 'claude' ? '.claude/settings.json' : '.codex/hooks.json';
+      assert.equal(JSON.parse(readFileSync(join(root, hooksFile), 'utf8')).hooks.UserPromptSubmit.length, 1);
+      assert.equal(commit(root, 'plan').code, 0);
+      w(root, 'src/add.js', ADD); w(root, 'test/add.test.js', ADD_TEST);
+      assert.equal(commit(root, 'add').code, 0);
+      const run = ev => {
+        const r = sh(root, 'node', [join(root, '.git/glite/glite.mjs'), 'hook', client], JSON.stringify({ cwd: root, session_id: 's1', ...ev }));
+        return r.stdout.trim() ? JSON.parse(r.stdout) : null;
+      };
+      // Several stops while waiting (e.g. on a background review) all pause.
+      for (let i = 0; i < 5; i++) assert.equal(run({ hook_event_name: 'Stop' }), null, `stop ${i} should pause`);
+      // Harness-written prompts (background reports, Stop continuations) do not end the pause.
+      run({ hook_event_name: 'UserPromptSubmit', prompt: '<task-notification>\n<task-id>x</task-id>\n</task-notification>' });
+      run({ hook_event_name: 'UserPromptSubmit', prompt: 'glite: not done. Start it.' });
+      assert.equal(run({ hook_event_name: 'Stop' }), null);
+      // A subagent's prompt does not end it either.
+      run({ hook_event_name: 'UserPromptSubmit', prompt: 'go on', agent_id: 'sub1' });
+      assert.equal(run({ hook_event_name: 'Stop' }), null);
+      // The user replies: the next stop enforces phase "mul" again.
+      run({ hook_event_name: 'UserPromptSubmit', prompt: 'looks good, go on' });
+      const s = run({ hook_event_name: 'Stop' });
+      assert.equal(s.decision, 'block');
+      assert.match(s.reason, /Phase "mul" has no commit proving it yet/);
+      assert.equal(existsSync(join(root, '.git/glite/checkpoint.json')), false);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
 test('SessionStart clears stale checkpoint marker so a new session does not pause immediately', () => {
   const dir = mkdtempSync(join(tmpdir(), 'glite-cp-stale-'));
   const root = join(dir, 'r');
