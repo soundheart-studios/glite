@@ -398,7 +398,19 @@ const checkEnv = () => cleanEnv({ GLITE_PROVING: '1' });
 function runCheck(cwd, cmd, timeoutMs) {
   const r = spawnSync('sh', ['-c', cmd], { cwd, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 << 20, env: checkEnv() });
   const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
-  return { pass: r.status === 0, tail: out.split('\n').filter(Boolean).slice(-25).join('\n') || `(exit ${r.status}${r.error ? `, ${r.error.message}` : ''})` };
+  return { pass: r.status === 0, tail: failureExcerpt(out) || `(exit ${r.status}${r.error ? `, ${r.error.message}` : ''})` };
+}
+
+// The part of a failed check's output that says what failed: from the first
+// failure marker (TAP "not ok", cargo panics/failures, FAIL/Error lines), else
+// the last lines. A passing test list ahead of the summary says nothing.
+const FAILURE_LINE = /^\s*(not ok\b|FAIL\b|failures:|thread '.*' panicked|error(\[\w+\])?:|\w*Error\b)|panicked at /;
+export function failureExcerpt(out, max = 30) {
+  const lines = String(out ?? '').split('\n').filter(l => l.trim());
+  const at = lines.findIndex(l => FAILURE_LINE.test(l));
+  if (at < 0) return lines.slice(-max).join('\n');
+  const part = lines.slice(at, at + max);
+  return part.join('\n') + (lines.length > at + max ? `\n… (${lines.length - at - max} more lines)` : '');
 }
 
 // A throwaway worktree holding exactly `tree`, with plan.link symlinked in.
@@ -446,7 +458,7 @@ function stillPasses(root, plan, phase, base, tree, rev = 'HEAD') {
   const testsChanged = changed(root, base, tree).some(f => matches(phase.tests, f));
   return withTree(root, plan, tree, wt => {
     const r = runCheck(wt, phase.check, timeout);
-    const steps = [`${r.pass ? 'pass' : 'FAIL'}: done phase "${phase.id}" still passes${r.pass ? '' : `\n${r.tail}`}`];
+    const steps = [r.pass ? `pass: done phase "${phase.id}" still passes` : `FAIL: done phase "${phase.id}" no longer passes \`${phase.check}\`\n${r.tail}`];
     if (!r.pass || !testsChanged) return { ok: r.pass, steps };
     // Done phase's tests changed: verify they still depend on its code (prevents hollowing tests on a done phase).
     const sha = proofCommit(root, rev, phase.id);
@@ -1409,6 +1421,12 @@ export function routine(root, opts = {}) {
   }
   const list = st.all.map(p => `- ${st.done.has(p.id) ? '[done]' : p === st.current ? '[CURRENT]' : '[later]'}${p.checkpoint ? ' [checkpoint]' : ''} ${p.id}${p.goal ? `: ${p.goal}` : ''} (files ${p.files.join(', ')}; tests ${p.tests.join(', ') || 'none'}; check \`${p.check}\`)`).join('\n');
   if (!st.current) return `glite: every phase is done.\n${list}${client === 'agy' ? '\nIf you are tracking phases with `update_steps`, mark all phases done.' : ''}${note}`;
+  // Stop nags repeat on every stop: the session already has the phase list and
+  // guardrails from SessionStart, so name only the current phase and the routine.
+  if (opts.brief) {
+    const p = st.current;
+    return `Current phase: "${p.id}"${p.goal ? ` (${p.goal})` : ''}: files ${p.files.join(', ')}; tests ${p.tests.join(', ') || 'none'}; check \`${p.check}\`. Routine: test that fails, code until \`${p.check}\` passes, then \`git add -A && git commit -m "${p.id}: <what>"\`. \`node .glite/glite.mjs status\` shows the whole plan and guardrails.`;
+  }
   const cpNote = st.current.checkpoint ? ` Phase "${st.current.id}" is a checkpoint: once committed, summarize progress and stop for user review.` : '';
   const docNote = existsSync(join(root, PLAN_DOC)) ? ` Read \`${PLAN_DOC}\` before editing — it holds the locked decisions, non-goals, and design specs.` : '';
   const trackNote = client === 'agy' ? ' Mirror the phases above in `update_steps` (done / in_progress / pending) and update it as each phase is committed so the user sees live progress.' : '';
@@ -1422,9 +1440,12 @@ export function checkStop(root, sessionKey = 'none', client = 'agy', opts = {}) 
   const tree = workTree(root);
   const headSha = git(['rev-parse', '-q', '--verify', 'HEAD'], { cwd: root, allow: true }).out;
   const dirtyFiles = changed(root, base, tree);
-  // Pause cleanly when the agent only wrote a Day-2 plan draft under .glite/draft/.
-  if (dirtyFiles.length && dirtyFiles.every(f => f.startsWith(`${DRAFT_DIR}/`))) {
-    return { decision: 'stop', reason: `glite: plan draft ready in ${DRAFT_DIR}/ — review and run \`glite apply-plan\` from your terminal (or remove ${DRAFT_DIR}/ to resume phase "${st.current.id}")` };
+  // Pause cleanly when the agent wrote a Day-2 plan draft under .glite/draft/:
+  // it is waiting for the person to apply it, even with phase work in progress.
+  const draftFiles = dirtyFiles.filter(f => f.startsWith(`${DRAFT_DIR}/`));
+  if (draftFiles.length) {
+    const other = dirtyFiles.length - draftFiles.length;
+    return { decision: 'stop', reason: `glite: plan draft ready in ${DRAFT_DIR}/ — review and run \`glite apply-plan\` from your terminal (or remove ${DRAFT_DIR}/ to resume phase "${st.current.id}")${other ? `; ${other} other changed file${other === 1 ? '' : 's'} stay uncommitted` : ''}` };
   }
   // Pause at a checkpoint phase when just committed and working tree is clean.
   // sticky (Claude Code, Codex): the pause holds across stops until the user
@@ -1453,7 +1474,7 @@ export function checkStop(root, sessionKey = 'none', client = 'agy', opts = {}) 
   n[key] = { sig, count, doneCount: st.done.size, total }; writeFileSync(f, JSON.stringify(n));
   if (count > STOP_CAP) return { decision: 'stop', reason: `glite: stopping after ${STOP_CAP} continuations without progress; phase "${st.current.id}" is still not proven\n\n${report(root)}` };
   if (total > STOP_TOTAL_CAP) return { decision: 'stop', reason: `glite: stopping after ${STOP_TOTAL_CAP} continuations without completing phase "${st.current.id}"\n\n${report(root)}` };
-  const go = reason => ({ decision: 'continue', reason: `glite: not done. ${reason}\n\n${routine(root, { client })}` });
+  const go = reason => ({ decision: 'continue', reason: `glite: not done. ${reason}\n\n${routine(root, { client, brief: true })}` });
   if (!dirtyFiles.length) return go(`Phase "${st.current.id}" has no commit proving it yet, and nothing is in progress. Start it.`);
   const v = judge(root, base, tree);
   if (!v.ok) return go(`${v.reason}.\n${(v.steps ?? []).join('\n')}`);

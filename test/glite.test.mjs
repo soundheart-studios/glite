@@ -477,10 +477,25 @@ for (const client of ['claude', 'codex']) {
       const s = run({ hook_event_name: 'Stop' });
       assert.equal(s.decision, 'block');
       assert.match(s.reason, /Phase "mul" has no commit proving it yet/);
+      // The nag names the current phase only, not the whole plan again.
+      assert.match(s.reason, /Current phase: "mul"/);
+      assert.doesNotMatch(s.reason, /\[done\]/);
       assert.equal(existsSync(join(root, '.git/glite/checkpoint.json')), false);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 }
+
+test('failed checks show the failure, not the passing tests before the summary', async () => {
+  const { failureExcerpt } = await import(GLITE);
+  const tap = ['# Subtest: a', 'not ok 1 - a breaks', '  ---', "  error: 'expected 1 got 2'", '  ...', ...Array.from({ length: 40 }, (_, i) => `ok ${i + 2} - fine ${i}`), '# pass 40', '# fail 1'].join('\n');
+  const ex = failureExcerpt(tap);
+  assert.match(ex.split('\n')[0], /^not ok 1 - a breaks/);
+  assert.match(ex, /expected 1 got 2/);
+  assert.match(ex, /more lines\)$/);
+  const cargo = ['running 3 tests', 'test x ... ok', "thread 'y' panicked at src/lib.rs:3:5:", 'assertion failed', 'test result: FAILED'].join('\n');
+  assert.match(failureExcerpt(cargo), /^thread 'y' panicked/);
+  assert.equal(failureExcerpt('a\nb\nc', 2), 'b\nc');
+});
 
 test('SessionStart clears stale checkpoint marker so a new session does not pause immediately', () => {
   const dir = mkdtempSync(join(tmpdir(), 'glite-cp-stale-'));
@@ -739,6 +754,12 @@ test('Day-2 plan revisions use .glite/draft/, pause Stop cleanly, and commit via
     const st = hook(root, { hookEventName: 'Stop', conversationId: 'draft1' });
     assert.equal(st.decision, 'stop');
     assert.match(st.reason, /plan draft ready in \.glite\/draft\//);
+    // Still pauses with phase work in progress beside the draft (waiting on the person to apply it).
+    w(root, 'src/add.js', 'export const add = (a, b) => a + b;\n');
+    const st2 = hook(root, { hookEventName: 'Stop', conversationId: 'draft2' });
+    assert.equal(st2.decision, 'stop');
+    assert.match(st2.reason, /plan draft ready.*1 other changed file stay uncommitted/);
+    rmSync(join(root, 'src/add.js'), { force: true });
     // Agent writes a valid 3-phase draft + doc; even with an unrelated file staged, apply-plan commits only .glite/.
     const plan3 = { phases: [...PLAN.phases, { id: 'sub', goal: 'sub(a,b)', files: ['src/sub.js'], tests: ['test/sub.test.js'], check: 'node --test test/sub.test.js' }] };
     w(root, '.glite/draft/plan.json', JSON.stringify(plan3, null, 2) + '\n');
