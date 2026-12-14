@@ -264,9 +264,13 @@ glite guard test <id> [event.json | -] [--path f]... [--content t] [--command c]
 ## For contributors
 
 ```sh
-npm test      # 45 tests: proofs, hooks, checkpoints, all three agents, guardrails, plan drafts, bypass attempts
+npm test      # 51 tests: proofs, hooks, checkpoints, all three agents, guardrails, plan drafts, bypass attempts
 ```
 
 [PLAN.md](./PLAN.md) has the design notes, what's been verified live in each agent, and how to re-run that validation. [ontology/](./ontology) holds the shared vocabulary the planning and guardrail interviews follow.
 
 **Limits, honestly:** local hooks are strong guardrails, not a locked vault. Anyone with full shell access can get around them. The proof shows a test *depends on* the code, not that the test is thorough. `Glite-Proof` trailers are designed so a CI server could re-check them later.
+
+## License
+
+MIT. See [LICENSE](./LICENSE). To report a security problem, see [SECURITY.md](./SECURITY.md).

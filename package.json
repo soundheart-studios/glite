@@ -1,7 +1,7 @@
 {
   "name": "@soundheart/glite",
   "version": "0.1.0",
-  "description": "Local, CI-free phase enforcement and red-green proof gates for Gemini in Antigravity CLI (agy).",
+  "description": "Keep AI coding agents honest on your own machine: proven phases and house rules for Antigravity (agy), Claude Code and Codex, enforced by hooks and git.",
   "type": "module",
   "bin": {
     "glite": "./glite.mjs"
@@ -12,5 +12,28 @@
   "engines": {
     "node": ">=20"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/soundheart-studios/glite.git"
+  },
+  "homepage": "https://github.com/soundheart-studios/glite#readme",
+  "bugs": {
+    "url": "https://github.com/soundheart-studios/glite/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "git-hooks",
+    "guardrails",
+    "tdd"
+  ],
+  "files": [
+    "glite.mjs",
+    "ontology",
+    "README.md",
+    "LICENSE"
+  ]
 }

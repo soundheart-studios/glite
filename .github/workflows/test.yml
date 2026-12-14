@@ -1,0 +1,16 @@
+# glite's own tests, on every push and pull request.
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: git identity for the tests' throwaway repositories
+        run: git config --global user.name glite-ci && git config --global user.email glite-ci@example.invalid && git config --global init.defaultBranch main
+      - run: npm test
