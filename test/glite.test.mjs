@@ -497,6 +497,21 @@ test('failed checks show the failure, not the passing tests before the summary',
   assert.equal(failureExcerpt('a\nb\nc', 2), 'b\nc');
 });
 
+test('re-running init with a committed plan says the plan stays active and how to commit the updated glite files', () => {
+  const { root, done } = repo();
+  try {
+    const same = sh(root, 'node', [GLITE, 'init']);
+    assert.equal(same.code, 0, same.out);
+    assert.match(same.out, /The committed plan stays active\./);
+    assert.doesNotMatch(same.out, /apply-plan|to activate|GLITE_ALLOW_META/);
+    // An older copy in the repo: init replaces it and says how to commit just that.
+    w(root, '.glite/glite.mjs', '// old glite\n');
+    git(root, 'add', '-A'); assert.equal(git(root, 'commit', '-q', '-m', 'old', '--no-verify').code, 0);
+    const up = sh(root, 'node', [GLITE, 'init']);
+    assert.match(up.out, /GLITE_ALLOW_META=1 git commit -m "glite: update" -- \.glite\/glite\.mjs$/m);
+  } finally { done(); }
+});
+
 test('SessionStart clears stale checkpoint marker so a new session does not pause immediately', () => {
   const dir = mkdtempSync(join(tmpdir(), 'glite-cp-stale-'));
   const root = join(dir, 'r');

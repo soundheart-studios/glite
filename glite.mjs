@@ -2070,7 +2070,14 @@ export function init(root, opts = {}) {
   const hookSummary = customHooksPath
     ? `git hooks in ${customHooksPath} (${GIT_HOOKS.join(', ')}${chained.length ? `; chained: ${chained.join(', ')}` : ''})`
     : `git hooks (${GIT_HOOKS.join(', ')}${chained.length ? `; chained: ${chained.join(', ')}` : ''})`;
-  const nextStep = existsSync(join(root, PLAN))
+  const planActive = git(['cat-file', '-e', `HEAD:${PLAN}`], { cwd: root, allow: true }).ok;
+  const nextStep = planActive
+    ? (() => {
+      const meta = ['.glite/glite.mjs', '.agents/hooks.json', '.claude/settings.json', '.codex/hooks.json'];
+      const dirty = changed(root, baseTree(root), workTree(root)).filter(f => meta.includes(f));
+      return `The committed plan stays active.${dirty.length ? ` Commit the updated glite files on their own with: GLITE_ALLOW_META=1 git commit -m "glite: update" -- ${dirty.join(' ')}` : ''}`;
+    })()
+    : existsSync(join(root, PLAN))
     ? 'Review .glite/plan.json, then run `glite apply-plan` (or `git add -A && git commit -m "plan"`) to activate.'
     : 'Next: launch `agy`, `claude`, or `codex` here and run `/glite-plan` (or create `.glite/plan.json`), then run `glite apply-plan` to lock and commit it.';
   return `glite set up in ${root}: .git/glite/glite.mjs, ${installedClients.join(', ')}, skills ({glite,glite-status,glite-review,glite-plan,glite-guardrails}), ${hookSummary}.\n${nextStep}`;
