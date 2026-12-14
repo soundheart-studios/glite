@@ -512,6 +512,19 @@ test('re-running init with a committed plan says the plan stays active and how t
   } finally { done(); }
 });
 
+test('validate sums up phases sharing files in one note instead of a WARN per file', () => {
+  const plan = { phases: [
+    { id: 'a', goal: 'a', files: ['src/a.js', 'CHANGELOG.md'], tests: ['test/a.test.js'], check: 'true' },
+    { id: 'b', goal: 'b', files: ['src/a.js', 'CHANGELOG.md'], tests: ['test/b.test.js'], check: 'true' },
+    { id: 'c', goal: 'c', files: ['src/c.js', 'CHANGELOG.md'], tests: ['test/c.test.js'], check: 'true' },
+  ] };
+  const r = sh(tmpdir(), 'node', [GLITE, 'validate', '-'], JSON.stringify(plan));
+  assert.equal(r.code, 0, r.out);
+  assert.doesNotMatch(r.out, /WARN/);
+  assert.equal((r.out.match(/^note: /gm) ?? []).length, 1);
+  assert.match(r.out, /^note: 2 phases share files with earlier phases \(most often CHANGELOG\.md, src\/a\.js\)\. That is fine/m);
+});
+
 test('SessionStart clears stale checkpoint marker so a new session does not pause immediately', () => {
   const dir = mkdtempSync(join(tmpdir(), 'glite-cp-stale-'));
   const root = join(dir, 'r');

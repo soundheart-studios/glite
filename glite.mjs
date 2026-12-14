@@ -208,6 +208,7 @@ export function validatePlan(raw, opts = {}) {
   }
   const seenIds = new Set();
   const seenFiles = new Map();
+  const sharing = {};
   let checkpoints = 0;
   for (let i = 0; i < raw.phases.length; i++) {
     const ph = raw.phases[i];
@@ -251,7 +252,7 @@ export function validatePlan(raw, opts = {}) {
     }
     for (const f of files) {
       if (typeof f !== 'string') continue;
-      if (seenFiles.has(f)) warnings.push(`${label}: files entry "${f}" also appears in phase "${seenFiles.get(f)}" (supported, ensure earlier phase checks stay green)`);
+      if (seenFiles.has(f)) { (sharing[ph.id ?? `#${i}`] ??= new Set()).add(f); }
       else seenFiles.set(f, ph.id ?? `#${i}`);
     }
   }
@@ -276,7 +277,17 @@ export function validatePlan(raw, opts = {}) {
   } else if (opts.checkDoc && raw.phases.length >= 3) {
     warnings.push(`${raw.phases.length}-phase plan has no companion plan.md; add .glite/plan.md for decisions, non-goals, and design specs`);
   }
-  return { ok: errors.length === 0, errors, warnings };
+  // Phases sharing files is normal (fix-up phases, CHANGELOG.md) and enforced:
+  // a commit touching a done phase's files re-runs that phase's check. One
+  // calm note, not a WARN per file.
+  const notes = [];
+  const sharers = Object.keys(sharing);
+  if (sharers.length) {
+    const top = Object.entries([...Object.values(sharing)].flatMap(x => [...x]).reduce((m, f) => (m[f] = (m[f] ?? 0) + 1, m), {}))
+      .sort((a, b) => b[1] - a[1]).slice(0, 3).map(([f]) => f);
+    notes.push(`${sharers.length} phase${sharers.length === 1 ? '' : 's'} share files with earlier phases (most often ${top.join(', ')}). That is fine: a commit that touches a finished phase's files re-runs that phase's check.`);
+  }
+  return { ok: errors.length === 0, errors, warnings, notes };
 }
 
 export function loadPlan(root) {
@@ -2195,6 +2206,7 @@ export function applyPlan(root, args = []) {
     docText = effectiveDoc ? readFileSync(effectiveDoc, 'utf8') : null;
     Object.assign(res, validatePlan(parsed, { docText, checkDoc: true }));
     for (const w of res.warnings) console.log(`WARN: ${w}`);
+    for (const n of res.notes ?? []) console.log(`note: ${n}`);
     for (const e of res.errors) console.error(`ERROR: ${e}`);
   }
   printMeta(meta);
@@ -2426,6 +2438,7 @@ export function main(argv) {
     const docText = effectiveDoc ? readFileSync(effectiveDoc, 'utf8') : null;
     const res = validatePlan(parsed, { docText, checkDoc: Boolean(resolvedTarget || docPath) });
     for (const w of res.warnings) console.log(`WARN: ${w}`);
+    for (const n of res.notes ?? []) console.log(`note: ${n}`);
     for (const e of res.errors) console.error(`ERROR: ${e}`);
     if (meta?.present) printMeta(meta);
     const ok = res.ok && (!meta || meta.ok);
