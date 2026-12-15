@@ -1,6 +1,6 @@
 {
   "name": "@soundheart/glite",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Keep AI coding agents honest on your own machine: proven phases and house rules for Antigravity (agy), Claude Code and Codex, enforced by hooks and git.",
   "type": "module",
   "bin": {

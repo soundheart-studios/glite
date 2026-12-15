@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 — 2026-12-14
 
 - **Windows support.** Checks and house rules run with Git for Windows' `sh` and Unix tools, found next to `git` even when they are not on PATH; a missing `sh` says to install Git for Windows. Tested on Windows 11 with Git's default install, and in CI on `windows-latest`.
 - **PowerShell and cmd can't touch glite's files.** `Set-Content`, `Out-File`, `Remove-Item`, `Copy-Item`, `New-Item`, their aliases (`sc`, `ri`, …), `del`, `copy`, `.NET [IO.File]` writes and `$env:GLITE_ALLOW_META =` are refused on protected paths, as `rm` and `>` already were. `\` separators and any letter case count. This closed a gap on every OS, not only Windows.
