@@ -6,7 +6,7 @@
 - **PowerShell and cmd can't touch glite's files.** `Set-Content`, `Out-File`, `Remove-Item`, `Copy-Item`, `New-Item`, their aliases (`sc`, `ri`, …), `del`, `copy`, `.NET [IO.File]` writes and `$env:GLITE_ALLOW_META =` are refused on protected paths, as `rm` and `>` already were. `\` separators and any letter case count. This closed a gap on every OS, not only Windows.
 - **All of `.git` is protected**, not just `.git/hooks` (`cd .git; …` no longer slips past).
 - **House rules see PowerShell writes** at tool time (`Set-Content -Path src\db\q.sql` matches `src/db/**`).
-- **Windows fixes:** `init` recognizes Claude Code worktrees, Codex hook approval is read from the right home folder, hook commands use `/` paths, guard scripts stay executable when applied from Windows, and proof workspaces link folders as junctions.
+- **Windows fixes:** `init` recognizes Claude Code worktrees, Codex hook approval is read from the right home folder, hook commands use `/` paths, guard scripts stay executable when applied from Windows, proof workspaces link folders as junctions, and short (8.3) path names like `C:\Users\RUNNER~1` resolve to the same repo.
 
 ## v0.1.0 — 2026-12-14
 

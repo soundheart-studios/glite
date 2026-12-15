@@ -1253,7 +1253,7 @@ export function patchPaths(text) {
 function real(p) {
   let head = p, tail = '';
   for (;;) {
-    try { return join(realpathSync(head), tail); } catch {}
+    try { return join((IS_WIN ? realpathSync.native : realpathSync)(head), tail); } catch {}
     const up = resolve(head, '..');
     if (up === head) return p;
     tail = join(basename(head), tail);
@@ -2582,7 +2582,7 @@ export function main(argv) {
   return 2;
 }
 
-const isMain = () => { try { return realpathSync(process.argv[1]) === realpathSync(SELF); } catch { return false; } };
+const isMain = () => { try { return realpathSync.native(process.argv[1]) === realpathSync.native(SELF); } catch { return false; } };
 if (process.argv[1] && isMain()) {
   // exitCode, not exit(): exit() can drop output still queued for a pipe.
   try { process.exitCode = main(process.argv.slice(2)); } catch (e) { console.error(`glite: ${e.message}`); process.exitCode = 1; }
