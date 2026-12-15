@@ -50,7 +50,7 @@ Everything is recorded in plain git. There's no hidden state file to fiddle with
 
 ## Quick start
 
-**1. Install** (needs Node 20+ and git)
+**1. Install** (needs Node 20+ and git; macOS, Linux or Windows)
 
 ```sh
 git clone git@github.com:soundheart-studios/glite.git
@@ -153,7 +153,8 @@ In your agent:
 ## Good to know
 
 - **Changing the plan later:** run `/glite-plan` again. The agent writes a draft in `.glite/draft/`, and `glite apply-plan` swaps it in once you're happy.
-- **Shell tricks:** glite sees files the agent writes with its editor, with `>`/`>>`/`tee`, and with heredocs. Anything sneakier (a `cp`, a script) is still caught at commit.
+- **Shell tricks:** glite sees files the agent writes with its editor, with `>`/`>>`/`tee`, with heredocs, and with PowerShell (`Set-Content`, `Out-File`, `Add-Content`, `New-Item`). Anything sneakier (a `cp`, a script) is still caught at commit.
+- **Windows:** install [Git for Windows](https://git-scm.com/download/win). glite runs your checks and house rules with its `sh` and Unix tools, and finds them next to `git` even when they aren't on your PATH, so checks like `npm test` or `grep` work from PowerShell or cmd. PowerShell and cmd writes to glite's files are refused just like `rm` or `>`.
 - **Existing git hooks:** glite chains alongside them, including `core.hooksPath` setups, and `glite uninstall` unchains cleanly.
 - **Pushing changes to the plan or rules:** you'll need `GLITE_ALLOW_META=1` on the push as well as the commit. That's on purpose: it marks a human decision.
 - **It's local:** a determined person with a shell can always get around local hooks. glite is there to keep agents honest, not to stop you.
@@ -264,7 +265,7 @@ glite guard test <id> [event.json | -] [--path f]... [--content t] [--command c]
 ## For contributors
 
 ```sh
-npm test      # 51 tests: proofs, hooks, checkpoints, all three agents, guardrails, plan drafts, bypass attempts
+npm test      # 53 tests: proofs, hooks, checkpoints, all three agents, guardrails, plan drafts, bypass attempts
 ```
 
 [PLAN.md](./PLAN.md) has the design notes, what's been verified live in each agent, and how to re-run that validation. [ontology/](./ontology) holds the shared vocabulary the planning and guardrail interviews follow.

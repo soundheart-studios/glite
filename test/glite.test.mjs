@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const GLITE = join(dirname(fileURLToPath(import.meta.url)), '..', 'glite.mjs');
 
@@ -486,7 +486,7 @@ for (const client of ['claude', 'codex']) {
 }
 
 test('failed checks show the failure, not the passing tests before the summary', async () => {
-  const { failureExcerpt } = await import(GLITE);
+  const { failureExcerpt } = await import(pathToFileURL(GLITE).href);
   const tap = ['# Subtest: a', 'not ok 1 - a breaks', '  ---', "  error: 'expected 1 got 2'", '  ...', ...Array.from({ length: 40 }, (_, i) => `ok ${i + 2} - fine ${i}`), '# pass 40', '# fail 1'].join('\n');
   const ex = failureExcerpt(tap);
   assert.match(ex.split('\n')[0], /^not ok 1 - a breaks/);
@@ -1497,4 +1497,55 @@ test('init ignores linked worktrees of the same repo (e.g. .claude/worktrees) bu
     assert.match(nested.out, /nested git repo\(s\) .*: vendor-lib\./);
     assert.doesNotMatch(nested.out, /agent-1/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('PowerShell and cmd.exe writes to protected paths are refused in Claude Code and Codex, like their POSIX forms', () => {
+  const { root, done } = repo();
+  try {
+    const run = (client, command) => {
+      const ev = client === 'claude'
+        ? { hook_event_name: 'PreToolUse', cwd: root, session_id: 's', tool_name: 'Bash', tool_input: { command } }
+        : { hook_event_name: 'PreToolUse', cwd: root, session_id: 's', tool_name: 'shell', tool_input: { command: ['powershell', '-Command', command] } };
+      const r = sh(root, 'node', [join(root, '.git/glite/glite.mjs'), 'hook', client], JSON.stringify(ev));
+      return /"deny"|"block"/.test(r.stdout) || r.code === 2 ? 'deny' : 'allow';
+    };
+    const refused = [
+      'Set-Content .glite/plan.json "{}"',
+      "Set-Content -Path .glite\\plan.json -Value '{}'",
+      'Remove-Item -Recurse -Force .claude',
+      'Out-File -FilePath .codex\\hooks.json -InputObject x',
+      'Copy-Item x.json .GLITE\\plan.json',
+      'Add-Content .agents\\hooks.json x',
+      '"{}" | sc .glite/plan.json',
+      'ri .claude -r -fo',
+      'New-Item -ItemType File -Force .git\\hooks\\pre-commit',
+      'cd .git; Set-Content hooks\\pre-commit x',
+      '[IO.File]::WriteAllText(".glite\\plan.json", "{}")',
+      'del /f /q .claude\\settings.json',
+      'cmd /c copy /y x.json .glite\\plan.json',
+      '$env:GLITE_ALLOW_META = "1"; git commit -m x',
+    ];
+    const allowed = [
+      'Get-Content .glite/plan.json',
+      'node .glite/glite.mjs status',
+      'cat .glite/plan.md',
+      'Set-Content src/add.js "export const add = (a, b) => a + b"',
+      'git status',
+    ];
+    for (const client of ['claude', 'codex']) {
+      for (const c of refused) assert.equal(run(client, c), 'deny', `${client} should refuse: ${c}`);
+      for (const c of allowed) assert.equal(run(client, c), 'allow', `${client} should allow: ${c}`);
+    }
+  } finally { done(); }
+});
+
+test('shell write paths include PowerShell writers, with Windows separators normalized', async () => {
+  const { shellWritePaths } = await import(pathToFileURL(GLITE).href);
+  assert.deepEqual(shellWritePaths('Set-Content -Path src\\db\\q.sql -Value x'), ['src/db/q.sql']);
+  assert.deepEqual(shellWritePaths('Set-Content -Value x -Path src/b.sql'), ['src/b.sql']);
+  assert.deepEqual(shellWritePaths('"x" | Out-File -FilePath src/c.sql'), ['src/c.sql']);
+  assert.deepEqual(shellWritePaths('"x" | sc src/d.sql'), ['src/d.sql']);
+  assert.deepEqual(shellWritePaths('Add-Content -Encoding utf8 src/e.sql x'), ['src/e.sql']);
+  assert.deepEqual(shellWritePaths('Get-Content x | Out-File $null'), []);
+  assert.deepEqual(shellWritePaths('cat plan.md'), []);
 });

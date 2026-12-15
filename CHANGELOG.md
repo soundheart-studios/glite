@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Windows support.** Checks and house rules run with Git for Windows' `sh` and Unix tools, found next to `git` even when they are not on PATH; a missing `sh` says to install Git for Windows. Tested on Windows 11 with Git's default install, and in CI on `windows-latest`.
+- **PowerShell and cmd can't touch glite's files.** `Set-Content`, `Out-File`, `Remove-Item`, `Copy-Item`, `New-Item`, their aliases (`sc`, `ri`, …), `del`, `copy`, `.NET [IO.File]` writes and `$env:GLITE_ALLOW_META =` are refused on protected paths, as `rm` and `>` already were. `\` separators and any letter case count. This closed a gap on every OS, not only Windows.
+- **All of `.git` is protected**, not just `.git/hooks` (`cd .git; …` no longer slips past).
+- **House rules see PowerShell writes** at tool time (`Set-Content -Path src\db\q.sql` matches `src/db/**`).
+- **Windows fixes:** `init` recognizes Claude Code worktrees, Codex hook approval is read from the right home folder, hook commands use `/` paths, guard scripts stay executable when applied from Windows, and proof workspaces link folders as junctions.
+
 ## v0.1.0 — 2026-12-14
 
 First release. One file, no dependencies, Node 20+.

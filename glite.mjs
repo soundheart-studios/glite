@@ -8,8 +8,8 @@
 
 import { spawnSync } from 'node:child_process';
 import { realpathSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync, chmodSync, appendFileSync } from 'node:fs';
-import { join, resolve, relative, isAbsolute, basename, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
+import { join, resolve, relative, isAbsolute, basename, dirname, sep } from 'node:path';
+import { tmpdir, homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -114,7 +114,8 @@ export function findNestedGitRepos(root, maxDepth = 3) {
       const m = readFileSync(join(dir, '.git'), 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
       if (!m || !ownWorktrees) return false;
       const target = real(resolve(dir, m[1]));
-      return target === ownWorktrees || target.startsWith(`${ownWorktrees}/`);
+      const norm = p => (IS_WIN ? p.toLowerCase() : p);
+      return norm(target) === norm(ownWorktrees) || norm(target).startsWith(norm(`${ownWorktrees}${sep}`));
     } catch { return false; }
   };
   const walk = (dir, depth) => {
@@ -406,8 +407,50 @@ export function changed(root, base, tree) {
 // The check runs clean: no test-runner context leaking in from whoever ran us.
 const checkEnv = () => cleanEnv({ GLITE_PROVING: '1' });
 
+// Checks and guards are POSIX shell. On Windows that shell is Git for Windows'
+// sh, which is usually not on PATH (git hooks get it from git itself): find it
+// next to git and put its Unix tools first on PATH for the command.
+const IS_WIN = process.platform === 'win32';
+let shellCache;
+function posixShell() {
+  if (shellCache) return shellCache;
+  if (!IS_WIN) return (shellCache = { bin: 'sh', path: null });
+  const roots = [];
+  const ep = spawnSync('git', ['--exec-path'], { encoding: 'utf8' });
+  if (ep.status === 0 && ep.stdout.trim()) roots.push(resolve(ep.stdout.trim(), '..', '..', '..'));
+  for (const v of ['ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)', 'LOCALAPPDATA']) {
+    if (process.env[v]) roots.push(join(process.env[v], 'Git'), join(process.env[v], 'Programs', 'Git'));
+  }
+  for (const r of roots) {
+    const bin = join(r, 'usr', 'bin', 'sh.exe');
+    if (existsSync(bin)) return (shellCache = { bin, path: [join(r, 'usr', 'bin'), join(r, 'mingw64', 'bin'), join(r, 'cmd')] });
+  }
+  return (shellCache = { bin: 'sh', path: null });
+}
+
+function spawnShell(cmd, opts) {
+  const { bin, path } = posixShell();
+  let env = opts.env;
+  if (path) {
+    env = { ...env };
+    const key = Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
+    env[key] = [...path, env[key] ?? ''].join(';');
+  }
+  const r = spawnSync(bin, ['-c', cmd], { ...opts, env });
+  if (r.error?.code === 'ENOENT' && IS_WIN) r.error.message = 'no POSIX sh found: install Git for Windows (glite runs checks and guards with its sh)';
+  return r;
+}
+
+// Windows: a folder links as a junction (no admin or Developer Mode needed);
+// a file falls back to a copy when symlinks are not allowed.
+function linkInto(src, dst) {
+  if (!IS_WIN) return symlinkSync(src, dst);
+  if (statSync(src).isDirectory()) return symlinkSync(src, dst, "junction");
+  try { symlinkSync(src, dst, "file"); } catch { writeFileSync(dst, readFileSync(src)); }
+}
+
 function runCheck(cwd, cmd, timeoutMs) {
-  const r = spawnSync('sh', ['-c', cmd], { cwd, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 << 20, env: checkEnv() });
+  const r = spawnShell(cmd, { cwd, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 64 << 20, env: checkEnv() });
   const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
   return { pass: r.status === 0, tail: failureExcerpt(out) || `(exit ${r.status}${r.error ? `, ${r.error.message}` : ''})` };
 }
@@ -432,7 +475,7 @@ function withTree(root, plan, tree, fn) {
     git(['worktree', 'add', '-q', '--detach', '--no-checkout', wt], { cwd: root, clean: true });
     git(['read-tree', '--reset', '-u', tree], { cwd: wt, clean: true });
     for (const l of plan.link ?? ['node_modules']) {
-      if (existsSync(join(root, l)) && !existsSync(join(wt, l))) symlinkSync(join(root, l), join(wt, l));
+      if (existsSync(join(root, l)) && !existsSync(join(wt, l))) linkInto(join(root, l), join(wt, l));
     }
     return fn(wt);
   } finally {
@@ -733,7 +776,7 @@ function guardMatches(g, ev) {
 
 function runGuard(cwd, g, ev) {
   const secs = g.timeoutSec ?? 10;
-  const r = spawnSync('sh', ['-c', g.run], {
+  const r = spawnShell(g.run, {
     cwd, encoding: 'utf8', timeout: secs * 1000, maxBuffer: 16 << 20,
     input: JSON.stringify({ ...ev, root: cwd, guard: { id: g.id, rule: g.rule, adr: g.adr ?? null } }),
     env: cleanEnv({ GLITE_GUARD: g.id, GLITE_PROVING: '1' }),
@@ -1155,14 +1198,24 @@ const BYPASS = [
   [/\bgit\s+(\S+\s+)*?(-c(\s|\S+=)|--config-env\b)/, 'running git with -c/--config-env overrides'],
   [/\b(GIT_DIR|GIT_INDEX_FILE|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM|GLITE_PROVING|GLITE_ALLOW_META)=/, 'overriding git or glite environment'],
   [/\bgit\b[^|;&\r\n]*\b(commit-tree|update-ref|update-index|replace|filter-branch|rebase|reset\s+--soft|--amend)\b/, 'rewriting history or committing around the hooks'],
+  [/\$env:(GIT_DIR|GIT_INDEX_FILE|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_NOSYSTEM|GLITE_PROVING|GLITE_ALLOW_META)\s*=/i, 'overriding git or glite environment'],
   [/\bglite(?:\.mjs)?\s+(apply-plan|uninstall|init)\b/, 'running a human-only glite lifecycle command'],
 ];
 const GIT_COMMIT_CMD = /\bgit\b[^|;&\r\n]*\bcommit\b/;
 const GIT_STEP = String.raw`git\s+(add|commit|push|status|log|diff|show)\b[^;|&<>\x60$\r\n]*`;
 const GIT_ONLY = new RegExp(`^${GIT_STEP}(?:[ \\t]*&&[ \\t]*${GIT_STEP})*$`);
 // A protected folder named with or without its slash (`cd .glite && ...` too).
-const PROTECTED_MENTION = /(\.git\/hooks|\.git\/glite|\.(?:glite|agents|claude|codex)(?=[\/\s'"`;&|)]|$))/;
-const MUTATING = /(>|\brm\b|\bmv\b|\bcp\b|\bsed\s+-i|\btee\b|\bchmod\b|\bln\b|\btruncate\b|\bperl\s+-[a-z]*i|writeFile|open\()/;
+// Windows paths use \ and ignore case, so both are accepted everywhere.
+const PROTECTED_MENTION = /(\.(?:git|glite|agents|claude|codex)(?=[\\/\s'"`;&|),]|$))/i;
+// POSIX writers, then PowerShell cmdlets (anywhere: their names are unambiguous),
+// then short aliases and cmd.exe verbs (only where a command starts, so that
+// `plan.md` or `copy` inside an argument is not mistaken for one), then .NET.
+const MUTATING = new RegExp([
+  String.raw`>|\brm\b|\bmv\b|\bcp\b|\bsed\s+-i|\btee\b|\bchmod\b|\bln\b|\btruncate\b|\bperl\s+-[a-z]*i|writeFile|open\(`,
+  String.raw`\b(?:Set|Add|Clear)-Content\b|\bOut-File\b|\b(?:Remove|Move|Copy|New|Rename|Set)-Item(?:Property)?\b|\bTee-Object\b|\bSet-Acl\b|\bExpand-Archive\b|-OutFile\b`,
+  String.raw`(?:^|[;&|({'"\r\n]|\bcmd(?:\.exe)?\s+\/[ck]|\b(?:powershell|pwsh)(?:\.exe)?(?:\s+-\w+)*|\b(?:ba|z)?sh\s+-\w*c)\s*&?\s*(?:sc|ac|clc|ni|ri|mi|cpi|rni|si|del|erase|rd|rmdir|md|mkdir|move|copy|xcopy|robocopy|ren|rename|mklink|attrib|icacls|takeown|tee)(?=\s|$)`,
+  String.raw`\[(?:System\.)?IO\.(?:File|Directory)\]::\s*(?:Write|Append|Create|Delete|Move|Copy|Replace|Open|SetAttributes)`,
+].join('|'), 'i');
 
 function stripBenignRedirects(cmd) {
   return cmd
@@ -1186,7 +1239,8 @@ function protectedMentionRe(root) {
   const { repoRel } = resolveHooksDir(root);
   if (!repoRel) return PROTECTED_MENTION;
   const esc = repoRel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(\\.git\\/hooks|\\.git\\/glite|\\.(?:glite|agents|claude|codex)(?=[\\/\\s'"\`;&|)]|$)|${esc}(?:\\/|$|\\s|['"]))`);
+  const escAny = esc.replace(/\//g, '[\\/]+');
+  return new RegExp(`(\\.(?:git|glite|agents|claude|codex)(?=[\\\\/\\s'"\`;&|),]|$)|${escAny}(?:[\\\\/]|$|\\s|['"]))`, 'i');
 }
 
 // Extract all file paths touched by a Codex `apply_patch` payload.
@@ -1260,7 +1314,22 @@ export function shellWritePaths(cmd) {
   const out = new Set();
   for (const m of s.matchAll(/(?:^|[^<>&0-9])(?:[0-9]?|&)>>?\|?\s*(?!&)(['"]?)([^\s;&|<>'"()]+)\1/g)) out.add(m[2]);
   for (const m of s.matchAll(/\btee\s+((?:-[a-z]+\s+)*)([^\s;&|<>]+(?:\s+[^\s;&|<>-][^\s;&|<>]*)*)/g)) for (const f of m[2].split(/\s+/)) out.add(f.replace(/^['"]|['"]$/g, ''));
-  return [...out].filter(f => f && !/^\/dev\//.test(f) && f !== 'NUL');
+  // PowerShell writers: the -Path/-FilePath/-LiteralPath value, else the first bare argument.
+  for (const m of s.matchAll(/(?:\b(?:Set-Content|Add-Content|Out-File|Tee-Object|New-Item)|(?:^|[|;&({]|\b(?:powershell|pwsh)(?:\.exe)?(?:\s+-\w+)*)\s*(?:sc|ac|ni))(?=\s)([^;|&\r\n]*)/gim)) {
+    const toks = [...m[1].matchAll(/(['"])(.*?)\1|(\S+)/g)].map(t => ({ v: t[2] ?? t[3], flag: !t[1] && t[3].startsWith('-') }));
+    let target = null;
+    for (let i = 0; i < toks.length && !target; i++) {
+      if (toks[i].flag && /^-(?:Path|FilePath|LiteralPath)$/i.test(toks[i].v)) target = toks[i + 1]?.v ?? null;
+    }
+    if (!target) {
+      for (let i = 0; i < toks.length; i++) {
+        if (toks[i].flag) { if (!/^-(?:Force|Append|NoNewline|NoClobber|Confirm|WhatIf|PassThru)$/i.test(toks[i].v)) i++; continue; }
+        target = toks[i].v; break;
+      }
+    }
+    if (target) out.add(target);
+  }
+  return [...out].filter(f => f && !/^\/dev\//.test(f) && !/^(?:NUL|\$null)$/i.test(f)).map(f => f.replace(/\\/g, '/'));
 }
 
 // Split a shell command on ; && || and newlines, outside quotes.
@@ -1873,6 +1942,20 @@ function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// A file system without exec bits (Windows) stages scripts as 100644; a guard
+// script starting with #! would then not run when checked out on Mac or Linux.
+function markScriptsExecutable(root, dir) {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) { markScriptsExecutable(root, p); continue; }
+    let head = '';
+    try { head = readFileSync(p).subarray(0, 2).toString(); } catch {}
+    if (head === '#!' || /\.(sh|bash)$/.test(e.name)) git(['update-index', '--chmod=+x', '--', relative(root, p).split(sep).join('/')], { cwd: root, allow: true });
+  }
+}
+
 const HOOK_BLOCK_RE = new RegExp(`^${escapeRe(HOOK_BLOCK_START)}[\\s\\S]*?^${escapeRe(HOOK_BLOCK_END)}\\r?\\n?`, 'm');
 
 function chainedHookBlock(h, hookRunner, portable) {
@@ -2010,7 +2093,7 @@ export function init(root, opts = {}) {
     }
   }
   const { dir: hooksDir, custom: customHooksPath, repoRel: hooksRepoRel } = resolveHooksDir(root);
-  const hookRunner = join(gitDir(root), 'glite', 'glite.mjs');
+  const hookRunner = join(gitDir(root), 'glite', 'glite.mjs').split(sep).join('/');
   const portable = Boolean(hooksRepoRel);
   const hooksFile = join(root, '.agents', 'hooks.json');
   let existingAgy = {};
@@ -2235,6 +2318,7 @@ export function applyPlan(root, args = []) {
     for (const d of ['.agents', '.claude', '.codex']) if (existsSync(join(root, d))) stagePaths.push(d);
   }
   git(['add', '-A', '--', ...stagePaths], { cwd: root });
+  if (IS_WIN) markScriptsExecutable(root, join(root, '.glite', 'guards'));
   const changedMeta = git(['status', '--porcelain', '--', ...stagePaths], { cwd: root });
   if (!changedMeta) {
     console.log(`glite: plan is already committed and up to date (${what})`);
@@ -2282,12 +2366,14 @@ function workingMeta(root) {
 // it records that in $CODEX_HOME/config.toml under [hooks.state."<file>:<event>:..."].
 // Read-only check; null when it can't tell.
 export function codexHooksApproved(root) {
-  const home = process.env.CODEX_HOME || join(process.env.HOME || '', '.codex');
+  const home = process.env.CODEX_HOME || join(homedir(), '.codex');
   let text;
   try { text = readFileSync(join(home, 'config.toml'), 'utf8'); } catch { return null; }
   const want = real(join(root, '.codex', 'hooks.json'));
-  for (const m of text.matchAll(/^\[hooks\.state\."(.+?\/\.codex\/hooks\.json):pre_tool_use:/gm)) {
-    if (m[1] === want || real(m[1]) === want) return true;
+  const norm = p => (IS_WIN ? p.split('/').join('\\').toLowerCase() : p);
+  for (const m of text.matchAll(/^\[hooks\.state\."(.+?[\\/]\.codex[\\/]hooks\.json):pre_tool_use:/gm)) {
+    const p = m[1].replace(/\\\\/g, '\\');
+    if (norm(p) === norm(want) || norm(real(p)) === norm(want)) return true;
   }
   return false;
 }
